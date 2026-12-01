@@ -163,6 +163,10 @@ class LdFastRunner(
         env["ALW_LD_FAST_RUNTIME"] = sessionRuntimeDir.absolutePath
         env["ALW_LD_FAST_LD"] = ldFastLinkerPath
         env["ALW_PROOT_BIN"] = prootBinaryPath
+        env["MOZ_DISABLE_CONTENT_SANDBOX"] = "1"
+        env["MOZ_DISABLE_RDD_SANDBOX"] = "1"
+        env["MOZ_DISABLE_GMP_SANDBOX"] = "1"
+        env["MOZ_ENABLE_WAYLAND"] = "1"
         env["ALW_LD_FAST_EXE"] = targetVirtualPath
         env["ALW_LD_FAST_ACTIVE"] = "1"
         env["ALW_DISABLE_NOSANDBOX"] = "1"

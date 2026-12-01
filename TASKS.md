@@ -230,7 +230,8 @@ Registered 2026-11-30; CommandCode / local Linux; branch `main`; planning-only (
      - Regression: `getent ahostsv4 cloudflare.com` and `curl -sI --max-time 5 https://cloudflare.com | head -n 1` still exit `0`.
 
 2. **Task `TASK-043`: Fix Firefox Tab Crash (`-contentproc`) in LD_FAST**
-   - **Status:** TODO | **Priority:** P1 | **Device:** Xiaomi Pad 8 (`d370854b`) — `LD_FAST` | **Depends On:** `TASK-042`
+   - **Status:** In Progress (Root Cause Fixed & Headless Verified on `d370854b`; Wayland GUI check pending) | **Priority:** P1 | **Device:** Xiaomi Pad 8 (`d370854b`) — `LD_FAST` | **Depends On:** `TASK-042`
+   - **Root cause & fix (2026-12-01):** Android SELinux denies `open("/proc/self/fd/<memfd>", O_RDONLY)` so Firefox falls back to `/dev/shm` (`f2fs`), where `fcntl(fd, F_GET_SEALS)` returns `EINVAL` and child `-contentproc` rejects the handle (`W/SharedMemory shm is shrinkable??` → `IPDL protocol error: Shared memory PlatformHandle is not safe to map` → `SIGSEGV`). Hooked `F_GET_SEALS` (`F_SEAL_SHRINK`) and `F_ADD_SEALS` (`0`) for `/dev/shm` fds in `vfs_fs_stat.c`, and persisted `MOZ_DISABLE_{CONTENT,RDD,GMP}_SANDBOX=1` + `MOZ_ENABLE_WAYLAND=1` in `ld_fast_launch.sh` and `LdFastRunner.kt`. Verified on `d370854b`: `firefox --headless --screenshot /tmp/ff_test.png file:///etc/os-release` renders a `41,304 B` PNG with zero `SIGSEGV` or `-contentproc` crashes.
    - **Problem:** Firefox opens its main window in `LD_FAST`, but content tabs immediately crash (`Gah. Your tab just crashed.`) when spawning `-contentproc`.
    - **Allowed files:** `core/proot/native/ld_fast/ld_fast_launch.sh`, `core/proot/src/main/java/com/alw/workstation/core/proot/LdFastRunner.kt` (plus unit tests), and `core/proot/native/ld_fast/libvfs_preload.c` (only if diagnostics confirm an `execve`/`posix_spawn`/`LD_PRELOAD` or IPC blocker). Note if `LdFastRunner.kt` changes require an APK rebuild.
    - **Requirements:**

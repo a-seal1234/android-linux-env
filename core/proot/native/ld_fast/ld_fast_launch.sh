@@ -80,6 +80,10 @@ export ALW_LD_FAST_EXE="${TARGET_BIN}"
 export GLIBC_TUNABLES="glibc.pthread.rseq=0"
 export XDG_RUNTIME_DIR="/tmp/rt"
 export WAYLAND_DISPLAY="${WAYLAND_DISPLAY:-wayland-0}"
+export MOZ_DISABLE_CONTENT_SANDBOX=1
+export MOZ_DISABLE_RDD_SANDBOX=1
+export MOZ_DISABLE_GMP_SANDBOX=1
+export MOZ_ENABLE_WAYLAND=1
 export PATH="/usr/local/bin:/usr/bin:/bin:/usr/local/sbin:/usr/sbin"
 LIB_PATHS="${PROFILE_ROOT}/etc/alw/ld_fast:${PROFILE_ROOT}/usr/lib:${PROFILE_ROOT}/usr/lib/pulseaudio:${PROFILE_ROOT}/usr/lib/libproxy:${PROFILE_ROOT}/lib"
 for conf_dir in "${PROFILE_ROOT}/etc/ld.so.conf.d" "${PROFILE_ROOT}/usr/lib/ld.so.conf.d"; do

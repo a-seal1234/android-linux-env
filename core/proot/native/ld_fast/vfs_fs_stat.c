@@ -364,6 +364,26 @@ int dup3(int oldfd, int newfd, int flags) {
     return rc;
 }
 
+#ifndef F_ADD_SEALS
+#define F_ADD_SEALS 1033
+#endif
+#ifndef F_GET_SEALS
+#define F_GET_SEALS 1034
+#endif
+#ifndef F_SEAL_SHRINK
+#define F_SEAL_SHRINK 0x0002
+#endif
+
+static int is_shm_fd(int fd) {
+    char proc[64], target[PATH_MAX];
+    snprintf(proc, sizeof(proc), "/proc/self/fd/%d", fd);
+    ssize_t n = (ssize_t)raw_syscall6(SYS_readlinkat, AT_FDCWD, (long)proc,
+                                      (long)target, sizeof(target) - 1, 0, 0);
+    if (n <= 0) return 0;
+    target[n] = '\0';
+    return strstr(target, "/dev/shm/") != NULL || strstr(target, "/tmp/shm/") != NULL;
+}
+
 int fcntl(int fd, int cmd, ...) {
     va_list ap;
     va_start(ap, cmd);
@@ -373,6 +393,10 @@ int fcntl(int fd, int cmd, ...) {
         return (int)raw_syscall6(SYS_fcntl, fd, cmd, (long)arg, 0, 0, 0);
     }
     int rc = (int)raw_syscall6(SYS_fcntl, fd, cmd, (long)arg, 0, 0, 0);
+    if (rc < 0 && errno == EINVAL && is_shm_fd(fd)) {
+        if (cmd == F_GET_SEALS) { errno = 0; return F_SEAL_SHRINK; }
+        if (cmd == F_ADD_SEALS) { errno = 0; return 0; }
+    }
     if (rc >= 0 && (cmd == F_DUPFD || cmd == F_DUPFD_CLOEXEC)) {
         if (is_dri_fd(fd)) set_dri_fd(rc);
     }
@@ -388,6 +412,10 @@ int fcntl64(int fd, int cmd, ...) {
         return (int)raw_syscall6(SYS_fcntl, fd, cmd, (long)arg, 0, 0, 0);
     }
     int rc = (int)raw_syscall6(SYS_fcntl, fd, cmd, (long)arg, 0, 0, 0);
+    if (rc < 0 && errno == EINVAL && is_shm_fd(fd)) {
+        if (cmd == F_GET_SEALS) { errno = 0; return F_SEAL_SHRINK; }
+        if (cmd == F_ADD_SEALS) { errno = 0; return 0; }
+    }
     if (rc >= 0 && (cmd == F_DUPFD || cmd == F_DUPFD_CLOEXEC)) {
         if (is_dri_fd(fd)) set_dri_fd(rc);
     }
