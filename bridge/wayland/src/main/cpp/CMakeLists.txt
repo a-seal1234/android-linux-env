@@ -4,7 +4,11 @@ project("wayland_bridge")
 add_library(
     wayland_bridge
     SHARED
-    wayland_bridge.cpp
+    wayland_server.cpp
+    wayland_presenter.cpp
+    wayland_input.cpp
+    wayland_protocol.cpp
+    wayland_jni.cpp
     audio_bridge.cpp
     pty_bridge.cpp
 )
