@@ -6,7 +6,7 @@ set -euo pipefail
 #   ./build_vfs_preload.sh [output_so] [optional_sysroot]
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-SRC="${SCRIPT_DIR}/libvfs_preload.c"
+SRCS=("${SCRIPT_DIR}"/vfs_*.c)
 OUT="${1:-${SCRIPT_DIR}/libvfs_preload.so}"
 SYSROOT="${2:-${ALW_AARCH64_SYSROOT:-}}"
 
@@ -15,14 +15,14 @@ LDFLAGS=(-ldl -lpthread)
 
 if command -v aarch64-linux-gnu-gcc >/dev/null 2>&1; then
     echo "[ld_fast] Building with aarch64-linux-gnu-gcc -> ${OUT}"
-    aarch64-linux-gnu-gcc "${CFLAGS[@]}" "${SRC}" -o "${OUT}" "${LDFLAGS[@]}"
+    aarch64-linux-gnu-gcc "${CFLAGS[@]}" "${SRCS[@]}" -o "${OUT}" "${LDFLAGS[@]}"
 elif [ "$(uname -m)" = "aarch64" ] && command -v gcc >/dev/null 2>&1; then
     echo "[ld_fast] Building natively on aarch64 with gcc -> ${OUT}"
-    gcc "${CFLAGS[@]}" "${SRC}" -o "${OUT}" "${LDFLAGS[@]}"
+    gcc "${CFLAGS[@]}" "${SRCS[@]}" -o "${OUT}" "${LDFLAGS[@]}"
 elif command -v clang >/dev/null 2>&1 && [ -n "${SYSROOT}" ] && [ -d "${SYSROOT}/usr/include" ]; then
     echo "[ld_fast] Building with clang --target=aarch64-unknown-linux-gnu --sysroot=${SYSROOT} -> ${OUT}"
     clang --target=aarch64-unknown-linux-gnu --sysroot="${SYSROOT}" \
-        "${CFLAGS[@]}" "${SRC}" -o "${OUT}" "${LDFLAGS[@]}"
+        "${CFLAGS[@]}" "${SRCS[@]}" -o "${OUT}" "${LDFLAGS[@]}"
 else
     cat >&2 <<EOF
 [ld_fast] ERROR: No aarch64-unknown-linux-gnu C toolchain found on host.
@@ -31,7 +31,7 @@ Options:
   2. Pass an extracted Arch ARM rootfs as sysroot:
      $0 ${OUT} /path/to/rootfs/arch-aarch64
   3. Build directly inside the guest rootfs on-device:
-     gcc -O2 -fPIC -shared libvfs_preload.c -o libvfs_preload.so -ldl -lpthread
+     gcc -O2 -fPIC -shared vfs_*.c -o libvfs_preload.so -ldl -lpthread
 EOF
     exit 1
 fi

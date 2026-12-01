@@ -1,0 +1,1214 @@
+#include "vfs_internal.h"
+
+/* ============================================================================
+ * Virtual /proc/mounts and /proc/self/mountinfo
+ *
+ * On Android the guest root "/" is an alias for <ALW_LD_FAST_ROOT>, which lives
+ * on the writable /data partition (f2fs). The host /proc/mounts and
+ * /proc/self/mountinfo list "/" as the read-only erofs system partition, so
+ * `df` and `fastfetch` report the guest as full / read-only. Intercept opens
+ * of these proc files and serve a virtual copy in which the "/" entry is
+ * replaced by the "/data" entry (writable f2fs on the /data device). The
+ * virtual copy is written to an unlinked temp file under <fakefs>/tmp and the
+ * fd returned.
+ * =========================================================================== */
+
+int is_proc_mount_table(const char *path) {
+    if (!path || !path[0]) return 0;
+    if (strcmp(path, "/proc/mounts") == 0) return 1;
+    if (strcmp(path, "/proc/self/mountinfo") == 0) return 1;
+    if (strncmp(path, "/proc/", 6) == 0) {
+        const char *p = path + 6;
+        char pidbuf[16];
+        size_t i = 0;
+        while (p[i] >= '0' && p[i] <= '9' && i < sizeof(pidbuf) - 1) {
+            pidbuf[i] = p[i++];
+        }
+        pidbuf[i] = '\0';
+        if (i == 0 || strcmp(p + i, "/mountinfo") != 0) return 0;
+        char self[16];
+        snprintf(self, sizeof(self), "%d", (int)getpid());
+        if (strcmp(pidbuf, self) == 0) return 1;
+    }
+    return 0;
+}
+
+/* Extract the `field_idx`-th (0-based) space-separated field from [line, end). */
+static const char *nth_space_field(const char *line, const char *end, int field_idx,
+                                   size_t *out_len) {
+    const char *p = line;
+    for (int f = 0; f < field_idx; f++) {
+        while (p < end && *p != ' ') p++;
+        if (p >= end) return NULL;
+        p++; /* skip single space */
+    }
+    const char *fstart = p;
+    while (p < end && *p != ' ') p++;
+    *out_len = (size_t)(p - fstart);
+    return fstart;
+}
+
+/* Locate a line in /proc/mounts (field_idx=1) or mountinfo (field_idx=4)
+ * whose mount point field equals `mp`. */
+static char *find_mounts_line(char *content, size_t len, const char *mp, int field_idx) {
+    size_t mplen = strlen(mp);
+    char *line = content;
+    char *end = content + len;
+    while (line < end) {
+        char *eol = strchr(line, '\n');
+        const char *lend = eol ? eol : end;
+        size_t flen = 0;
+        const char *f = nth_space_field(line, lend, field_idx, &flen);
+        if (f && flen == mplen && strncmp(f, mp, flen) == 0) return line;
+        if (!eol) break;
+        line = eol + 1;
+    }
+    return NULL;
+}
+
+/* Build the virtual mount table: replace the "/" line with the "/data" line
+ * (mount point rewritten to "/"). `is_mountinfo` selects field 4 (mountinfo)
+ * instead of field 1 (/proc/mounts). Returns a newly allocated buffer of
+ * *out_len bytes, or NULL if the /data or / line is not found. */
+static char *virtualize_mounts(char *content, size_t len, size_t *out_len, int is_mountinfo) {
+    int field_idx = is_mountinfo ? 4 : 1;
+    char *data_line = find_mounts_line(content, len, "/data", field_idx);
+    char *root_line = find_mounts_line(content, len, "/", field_idx);
+    if (!data_line || !root_line) return NULL;
+
+    char *data_eol = strchr(data_line, '\n');
+    size_t data_len = data_eol ? (size_t)(data_eol - data_line)
+                               : (size_t)(content + len - data_line);
+
+    /* Build the replacement: copy data_line, change the "/data" field to "/". */
+    char *newroot = malloc(data_len + 1);
+    if (!newroot) return NULL;
+    memcpy(newroot, data_line, data_len);
+    newroot[data_len] = '\0';
+    size_t flen = 0;
+    const char *f = nth_space_field(newroot, newroot + data_len, field_idx, &flen);
+    if (f && flen == 5 && strncmp(f, "/data", 5) == 0) {
+        char *mf = (char *)f;
+        memmove(mf + 1, mf + 5, strlen(mf + 5) + 1);
+        mf[0] = '/';
+    }
+
+    char *root_eol = strchr(root_line, '\n');
+    size_t before_len = (size_t)(root_line - content);
+    size_t nr_len = strlen(newroot);
+    char *rest = root_eol ? root_eol : content + len;
+    size_t rest_len = (size_t)(content + len - rest);
+    char *out = malloc(before_len + nr_len + rest_len + 1);
+    if (!out) { free(newroot); return NULL; }
+    memcpy(out, content, before_len);
+    memcpy(out + before_len, newroot, nr_len);
+    memcpy(out + before_len + nr_len, rest, rest_len);
+    size_t off = before_len + nr_len + rest_len;
+    out[off] = '\0';
+    *out_len = off;
+    free(newroot);
+    return out;
+}
+
+/* Serve a virtual /proc/mounts or /proc/self/mountinfo, returning an open fd. */
+int serve_proc_mount_table(const char *path) {
+    int is_mountinfo = (strcmp(path, "/proc/mounts") != 0);
+    const char *real_path = is_mountinfo ? "/proc/self/mountinfo" : "/proc/mounts";
+    int fd = (int)raw_syscall6(SYS_openat, AT_FDCWD, (long)real_path,
+                               O_RDONLY | O_CLOEXEC, 0, 0, 0);
+    if (fd < 0) return fd;
+    char *buf = NULL;
+    size_t cap = 0, len = 0;
+    char chunk[8192];
+    for (;;) {
+        ssize_t n = (ssize_t)raw_syscall6(SYS_read, (long)fd, (long)chunk,
+                                          sizeof(chunk), 0, 0, 0);
+        if (n < 0) { raw_syscall6(SYS_close, (long)fd, 0, 0, 0, 0, 0); free(buf); return -1; }
+        if (n == 0) break;
+        if (len + (size_t)n + 1 > cap) {
+            cap = cap ? cap * 2 : 65536;
+            if (cap < len + (size_t)n + 1) cap = len + (size_t)n + 1;
+            char *nb = realloc(buf, cap);
+            if (!nb) { raw_syscall6(SYS_close, (long)fd, 0, 0, 0, 0, 0); free(buf); return -1; }
+            buf = nb;
+        }
+        memcpy(buf + len, chunk, (size_t)n);
+        len += (size_t)n;
+    }
+    raw_syscall6(SYS_close, (long)fd, 0, 0, 0, 0, 0);
+    if (!buf) return -1;
+    buf[len] = '\0';
+
+    size_t vlen = 0;
+    char *vbuf = virtualize_mounts(buf, len, &vlen, is_mountinfo);
+    if (!vbuf) {
+        vbuf = buf; /* fall back to the real table */
+        vlen = len;
+    } else {
+        free(buf);
+    }
+    buf = vbuf;
+
+    char tpath[PATH_MAX];
+    if (g_fakefs_root[0]) {
+        snprintf(tpath, sizeof(tpath), "%s/tmp/alw_mounts.%d", g_fakefs_root, (int)getpid());
+    } else {
+        snprintf(tpath, sizeof(tpath), "/tmp/alw_mounts.%d", (int)getpid());
+    }
+    int tfd = (int)raw_syscall6(SYS_openat, AT_FDCWD, (long)tpath,
+                                O_RDWR | O_CREAT | O_TRUNC | O_CLOEXEC, 0644, 0, 0);
+    if (tfd < 0) { free(buf); return -1; }
+    size_t off = 0;
+    while (off < vlen) {
+        ssize_t n = (ssize_t)raw_syscall6(SYS_write, (long)tfd, (long)(buf + off),
+                                          (long)(vlen - off), 0, 0, 0);
+        if (n < 0) { raw_syscall6(SYS_close, (long)tfd, 0, 0, 0, 0, 0); free(buf); return -1; }
+        off += (size_t)n;
+    }
+    /* Rewind so the returned fd is readable from the start. */
+    raw_syscall6(SYS_lseek, (long)tfd, 0L, (long)SEEK_SET, 0, 0, 0);
+    /* Unlink so the temp file does not linger; the open fd remains readable. */
+    raw_syscall6(SYS_unlinkat, AT_FDCWD, (long)tpath, 0, 0, 0, 0);
+    free(buf);
+    return tfd;
+}
+
+/* ============================================================================
+ * File, Stream, Directory, Linker & Metadata Syscall Interceptions
+ * =========================================================================== */
+
+int open(const char *pathname, int flags, ...) {
+    mode_t mode = 0;
+    if (flags & (O_CREAT | O_TMPFILE)) {
+        va_list ap;
+        va_start(ap, flags);
+        mode = (mode_t)va_arg(ap, int);
+        va_end(ap);
+    }
+    if (pathname && pathname[0] == '/' && is_proc_mount_table(pathname)) {
+        int fd = serve_proc_mount_table(pathname);
+        if (fd >= 0) return fd;
+    }
+    if (__builtin_expect(!g_initialized || g_in_init, 0)) {
+        return (int)raw_syscall6(SYS_openat, AT_FDCWD, (long)pathname, flags, mode, 0, 0);
+    }
+    if (!real_readlinkat) real_readlinkat = dlsym(RTLD_NEXT, "readlinkat");
+    bool dri = is_dri_path(pathname);
+    if (dri) {
+        flags = (flags & ~(O_WRONLY | O_RDWR | O_CREAT | O_TRUNC)) | O_RDONLY | O_CLOEXEC;
+    }
+    char buf[PATH_MAX];
+    const char *tpath = (flags & O_NOFOLLOW)
+                            ? translate_path(pathname, buf, sizeof(buf))
+                            : translate_path_follow(pathname, buf, sizeof(buf));
+    int fd = (int)raw_syscall6(SYS_openat, AT_FDCWD, (long)tpath, flags, mode, 0, 0);
+    if (dri && fd >= 0) set_dri_fd(fd);
+    return fd;
+}
+
+int open64(const char *pathname, int flags, ...) {
+    mode_t mode = 0;
+    if (flags & (O_CREAT | O_TMPFILE)) {
+        va_list ap;
+        va_start(ap, flags);
+        mode = (mode_t)va_arg(ap, int);
+        va_end(ap);
+    }
+    if (pathname && pathname[0] == '/' && is_proc_mount_table(pathname)) {
+        int fd = serve_proc_mount_table(pathname);
+        if (fd >= 0) return fd;
+    }
+    if (__builtin_expect(!g_initialized || g_in_init, 0)) {
+        return (int)raw_syscall6(SYS_openat, AT_FDCWD, (long)pathname, flags, mode, 0, 0);
+    }
+    if (!real_readlinkat) real_readlinkat = dlsym(RTLD_NEXT, "readlinkat");
+    bool dri = is_dri_path(pathname);
+    if (dri) {
+        flags = (flags & ~(O_WRONLY | O_RDWR | O_CREAT | O_TRUNC)) | O_RDONLY | O_CLOEXEC;
+    }
+    char buf[PATH_MAX];
+    const char *tpath = (flags & O_NOFOLLOW)
+                            ? translate_path(pathname, buf, sizeof(buf))
+                            : translate_path_follow(pathname, buf, sizeof(buf));
+    int fd = (int)raw_syscall6(SYS_openat, AT_FDCWD, (long)tpath, flags, mode, 0, 0);
+    if (dri && fd >= 0) set_dri_fd(fd);
+    return fd;
+}
+
+int __open_2(const char *pathname, int flags) {
+    return open(pathname, flags);
+}
+
+int __open64_2(const char *pathname, int flags) {
+    return open64(pathname, flags);
+}
+
+int __openat_2(int dirfd, const char *pathname, int flags) {
+    return openat(dirfd, pathname, flags);
+}
+
+int __openat64_2(int dirfd, const char *pathname, int flags) {
+    return openat64(dirfd, pathname, flags);
+}
+
+int openat(int dirfd, const char *pathname, int flags, ...) {
+    mode_t mode = 0;
+    if (flags & (O_CREAT | O_TMPFILE)) {
+        va_list ap;
+        va_start(ap, flags);
+        mode = (mode_t)va_arg(ap, int);
+        va_end(ap);
+    }
+    if (pathname && pathname[0] == '/' && is_proc_mount_table(pathname)) {
+        int fd = serve_proc_mount_table(pathname);
+        if (fd >= 0) return fd;
+    }
+    if (__builtin_expect(!g_initialized || g_in_init, 0)) {
+        return (int)raw_syscall6(SYS_openat, dirfd, (long)pathname, flags, mode, 0, 0);
+    }
+    if (!real_readlinkat) real_readlinkat = dlsym(RTLD_NEXT, "readlinkat");
+    bool dri = is_dri_path(pathname);
+    if (dri) {
+        flags = (flags & ~(O_WRONLY | O_RDWR | O_CREAT | O_TRUNC)) | O_RDONLY | O_CLOEXEC;
+    }
+    char buf[PATH_MAX];
+    const char *tpath = (pathname && pathname[0] == '/')
+                            ? ((flags & O_NOFOLLOW) ? translate_path(pathname, buf, sizeof(buf))
+                                                    : translate_path_follow(pathname, buf, sizeof(buf)))
+                            : pathname;
+    int fd = (int)raw_syscall6(SYS_openat, dirfd, (long)tpath, flags, mode, 0, 0);
+    if (dri && fd >= 0) set_dri_fd(fd);
+    return fd;
+}
+
+int openat64(int dirfd, const char *pathname, int flags, ...) {
+    mode_t mode = 0;
+    if (flags & (O_CREAT | O_TMPFILE)) {
+        va_list ap;
+        va_start(ap, flags);
+        mode = (mode_t)va_arg(ap, int);
+        va_end(ap);
+    }
+    if (pathname && pathname[0] == '/' && is_proc_mount_table(pathname)) {
+        int fd = serve_proc_mount_table(pathname);
+        if (fd >= 0) return fd;
+    }
+    if (__builtin_expect(!g_initialized || g_in_init, 0)) {
+        return (int)raw_syscall6(SYS_openat, dirfd, (long)pathname, flags, mode, 0, 0);
+    }
+    if (!real_readlinkat) real_readlinkat = dlsym(RTLD_NEXT, "readlinkat");
+    bool dri = is_dri_path(pathname);
+    if (dri) {
+        flags = (flags & ~(O_WRONLY | O_RDWR | O_CREAT | O_TRUNC)) | O_RDONLY | O_CLOEXEC;
+    }
+    char buf[PATH_MAX];
+    const char *tpath = (pathname && pathname[0] == '/')
+                            ? ((flags & O_NOFOLLOW) ? translate_path(pathname, buf, sizeof(buf))
+                                                    : translate_path_follow(pathname, buf, sizeof(buf)))
+                            : pathname;
+    int fd = (int)raw_syscall6(SYS_openat, dirfd, (long)tpath, flags, mode, 0, 0);
+    if (dri && fd >= 0) set_dri_fd(fd);
+    return fd;
+}
+
+int openat2(int dirfd, const char *pathname, const struct open_how *how, size_t size) {
+    if (pathname && pathname[0] == '/' && is_proc_mount_table(pathname)) {
+        int fd = serve_proc_mount_table(pathname);
+        if (fd >= 0) return fd;
+    }
+    resolve_syms();
+    bool dri = is_dri_path(pathname);
+    char buf[PATH_MAX];
+    bool nofollow = (how && (how->flags & O_NOFOLLOW));
+    const char *tpath = (pathname && pathname[0] == '/')
+                            ? (nofollow ? translate_path(pathname, buf, sizeof(buf))
+                                        : translate_path_follow(pathname, buf, sizeof(buf)))
+                            : pathname;
+    int fd = (int)raw_syscall6(SYS_openat2, dirfd, (long)tpath, (long)how, (long)size, 0, 0);
+    if (dri && fd >= 0) set_dri_fd(fd);
+    return fd;
+}
+
+int close(int fd) {
+    if (__builtin_expect(!g_initialized || g_in_init, 0)) {
+        return (int)raw_syscall6(SYS_close, fd, 0, 0, 0, 0, 0);
+    }
+    clear_dri_fd(fd);
+    return (int)raw_syscall6(SYS_close, fd, 0, 0, 0, 0, 0);
+}
+
+int dup(int oldfd) {
+    resolve_syms();
+    int newfd = real_dup ? real_dup(oldfd) : (int)real_syscall(SYS_dup, oldfd);
+    if (newfd >= 0 && is_dri_fd(oldfd)) set_dri_fd(newfd);
+    return newfd;
+}
+
+int dup2(int oldfd, int newfd) {
+    resolve_syms();
+    int rc = real_dup2 ? real_dup2(oldfd, newfd) : (int)real_syscall(SYS_dup3, oldfd, newfd, 0);
+    if (rc >= 0) {
+        if (is_dri_fd(oldfd)) set_dri_fd(rc);
+        else clear_dri_fd(rc);
+    }
+    return rc;
+}
+
+int dup3(int oldfd, int newfd, int flags) {
+    resolve_syms();
+    int rc = real_dup3 ? real_dup3(oldfd, newfd, flags) : (int)real_syscall(SYS_dup3, oldfd, newfd, flags);
+    if (rc >= 0) {
+        if (is_dri_fd(oldfd)) set_dri_fd(rc);
+        else clear_dri_fd(rc);
+    }
+    return rc;
+}
+
+int fcntl(int fd, int cmd, ...) {
+    va_list ap;
+    va_start(ap, cmd);
+    unsigned long arg = va_arg(ap, unsigned long);
+    va_end(ap);
+    if (__builtin_expect(!g_initialized || g_in_init, 0)) {
+        return (int)raw_syscall6(SYS_fcntl, fd, cmd, (long)arg, 0, 0, 0);
+    }
+    int rc = (int)raw_syscall6(SYS_fcntl, fd, cmd, (long)arg, 0, 0, 0);
+    if (rc >= 0 && (cmd == F_DUPFD || cmd == F_DUPFD_CLOEXEC)) {
+        if (is_dri_fd(fd)) set_dri_fd(rc);
+    }
+    return rc;
+}
+
+int fcntl64(int fd, int cmd, ...) {
+    va_list ap;
+    va_start(ap, cmd);
+    unsigned long arg = va_arg(ap, unsigned long);
+    va_end(ap);
+    if (__builtin_expect(!g_initialized || g_in_init, 0)) {
+        return (int)raw_syscall6(SYS_fcntl, fd, cmd, (long)arg, 0, 0, 0);
+    }
+    int rc = (int)raw_syscall6(SYS_fcntl, fd, cmd, (long)arg, 0, 0, 0);
+    if (rc >= 0 && (cmd == F_DUPFD || cmd == F_DUPFD_CLOEXEC)) {
+        if (is_dri_fd(fd)) set_dri_fd(rc);
+    }
+    return rc;
+}
+
+FILE *fopen(const char *pathname, const char *mode) {
+    resolve_syms();
+    char buf[PATH_MAX];
+    const char *tpath = translate_path_follow(pathname, buf, sizeof(buf));
+    return real_fopen(tpath, mode);
+}
+
+FILE *fopen64(const char *pathname, const char *mode) {
+    resolve_syms();
+    char buf[PATH_MAX];
+    const char *tpath = translate_path_follow(pathname, buf, sizeof(buf));
+    if (real_fopen64) return real_fopen64(tpath, mode);
+    return real_fopen(tpath, mode);
+}
+
+FILE *freopen(const char *pathname, const char *mode, FILE *stream) {
+    resolve_syms();
+    char buf[PATH_MAX];
+    const char *tpath = pathname ? translate_path_follow(pathname, buf, sizeof(buf)) : NULL;
+    return real_freopen(tpath, mode, stream);
+}
+
+FILE *freopen64(const char *pathname, const char *mode, FILE *stream) {
+    resolve_syms();
+    char buf[PATH_MAX];
+    const char *tpath = pathname ? translate_path_follow(pathname, buf, sizeof(buf)) : NULL;
+    if (real_freopen64) return real_freopen64(tpath, mode, stream);
+    return real_freopen(tpath, mode, stream);
+}
+
+/* setmntent() opens /proc/mounts (or /proc/self/mountinfo) for getmntent().
+ * fastfetch and other callers detect the fs type and the read-only flag from
+ * this table, so route it through the same virtual copy used by open(). */
+FILE *setmntent(const char *filename, const char *type) {
+    resolve_syms();
+    if (g_initialized && !g_in_init && filename && filename[0] == '/' &&
+        is_proc_mount_table(filename)) {
+        int fd = serve_proc_mount_table(filename);
+        if (fd >= 0) {
+            FILE *fp = real_fdopen ? real_fdopen(fd, type) : NULL;
+            if (fp) return fp;
+            raw_syscall6(SYS_close, (long)fd, 0, 0, 0, 0, 0);
+        }
+    }
+    if (real_setmntent) return real_setmntent(filename, type);
+    return NULL;
+}
+
+DIR *opendir(const char *name) {
+    resolve_syms();
+    char buf[PATH_MAX];
+    const char *tpath = translate_path_follow(name, buf, sizeof(buf));
+    return real_opendir(tpath);
+}
+
+DIR *fdopendir(int fd) {
+    resolve_syms();
+    return real_fdopendir ? real_fdopendir(fd) : NULL;
+}
+
+struct dirent *readdir(DIR *dirp) {
+    resolve_syms();
+    struct dirent *ent = real_readdir(dirp);
+    if (ent && strcmp(ent->d_name, "renderD128") == 0) {
+        ent->d_type = DT_CHR;
+    }
+    return ent;
+}
+
+struct dirent64 *readdir64(DIR *dirp) {
+    resolve_syms();
+    struct dirent64 *ent = real_readdir64 ? real_readdir64(dirp) : (struct dirent64 *)real_readdir(dirp);
+    if (ent && strcmp(ent->d_name, "renderD128") == 0) {
+        ent->d_type = DT_CHR;
+    }
+    return ent;
+}
+
+int scandir(const char *dirp, struct dirent ***namelist,
+            int (*filter)(const struct dirent *),
+            int (*compar)(const struct dirent **, const struct dirent **)) {
+    resolve_syms();
+    char buf[PATH_MAX];
+    const char *tpath = translate_path_follow(dirp, buf, sizeof(buf));
+    int rc = real_scandir(tpath, namelist, filter, compar);
+    return rc;
+}
+
+int scandir64(const char *dirp, struct dirent64 ***namelist,
+              int (*filter)(const struct dirent64 *),
+              int (*compar)(const struct dirent64 **, const struct dirent64 **)) {
+    resolve_syms();
+    char buf[PATH_MAX];
+    const char *tpath = translate_path_follow(dirp, buf, sizeof(buf));
+    if (real_scandir64) return real_scandir64(tpath, namelist, filter, compar);
+    return real_scandir(tpath, (struct dirent ***)namelist,
+                        (int (*)(const struct dirent *))filter,
+                        (int (*)(const struct dirent **, const struct dirent **))compar);
+}
+
+void *dlopen(const char *filename, int flags) {
+    resolve_syms();
+    char buf[PATH_MAX];
+    const char *tpath = (filename && filename[0] == '/')
+                            ? translate_path_follow(filename, buf, sizeof(buf))
+                            : filename;
+    return real_dlopen(tpath, flags);
+}
+
+char *realpath(const char *path, char *resolved_path) {
+    resolve_syms();
+    if (is_proc_self_exe(path)) {
+        char vpath[PATH_MAX];
+        ssize_t n = handle_proc_self_exe(AT_FDCWD, path, vpath, sizeof(vpath) - 1);
+        if (n > 0) {
+            vpath[n] = '\0';
+            if (resolved_path) {
+                snprintf(resolved_path, PATH_MAX, "%s", vpath);
+                return resolved_path;
+            }
+            return strdup(vpath);
+        }
+    }
+    char buf[PATH_MAX];
+    const char *tpath = translate_path(path, buf, sizeof(buf));
+    char raw[PATH_MAX];
+    if (!real_realpath(tpath, raw)) return NULL;
+
+    char vpath[PATH_MAX];
+    reverse_translate_path(raw, vpath, sizeof(vpath));
+    if (resolved_path) {
+        snprintf(resolved_path, PATH_MAX, "%s", vpath);
+        return resolved_path;
+    }
+    return strdup(vpath);
+}
+
+char *canonicalize_file_name(const char *path) {
+    return realpath(path, NULL);
+}
+
+/*
+ * glibc's *fortified* realpath entry point.
+ *
+ * Code built with _FORTIFY_SOURCE (QtCore, kitty, most distro binaries) does NOT
+ * call `realpath`; it calls `__realpath_chk(path, resolved, buflen)`, which is a
+ * distinct symbol that the plain `realpath` interposer never sees. Qt then got
+ * the *host* canonical path for guest directories, which broke QML module
+ * resolution (`module "qs.services" is not installed`) even though the raw
+ * directory listing worked. Route it through our translated realpath and honour
+ * the caller's buffer size the way glibc does.
+ */
+char *__realpath_chk(const char *path, char *resolved_path, size_t resolved_len) {
+    if (resolved_path != NULL) {
+        if (resolved_len < PATH_MAX) {
+            errno = ERANGE;
+            return NULL;
+        }
+        return realpath(path, resolved_path);
+    }
+    errno = EINVAL;
+    return NULL;
+}
+
+static uid_t g_real_uid = (uid_t)-1;
+static gid_t g_real_gid = (gid_t)-1;
+
+static void spoof_stat_owner(struct stat *st) {
+    if (!st) return;
+    if (g_real_uid == (uid_t)-1) {
+        g_real_uid = (uid_t)raw_syscall6(SYS_getuid, 0, 0, 0, 0, 0, 0);
+        g_real_gid = (gid_t)raw_syscall6(SYS_getgid, 0, 0, 0, 0, 0, 0);
+    }
+    if (st->st_uid == g_real_uid) st->st_uid = 0;
+    if (st->st_gid == g_real_gid) st->st_gid = 0;
+}
+
+static void spoof_stat64_owner(struct stat64 *st) {
+    if (!st) return;
+    if (g_real_uid == (uid_t)-1) {
+        g_real_uid = (uid_t)raw_syscall6(SYS_getuid, 0, 0, 0, 0, 0, 0);
+        g_real_gid = (gid_t)raw_syscall6(SYS_getgid, 0, 0, 0, 0, 0, 0);
+    }
+    if (st->st_uid == g_real_uid) st->st_uid = 0;
+    if (st->st_gid == g_real_gid) st->st_gid = 0;
+}
+
+static void spoof_dri_stat(struct stat *st) {
+    if (!st) return;
+    st->st_mode = (mode_t)(S_IFCHR | 0666);
+    st->st_rdev = makedev(DRI_DEV_MAJOR, DRI_DEV_MINOR);
+}
+
+static void spoof_dri_stat64(struct stat64 *st) {
+    if (!st) return;
+    st->st_mode = (mode_t)(S_IFCHR | 0666);
+    st->st_rdev = makedev(DRI_DEV_MAJOR, DRI_DEV_MINOR);
+}
+
+int fstat(int fd, struct stat *statbuf) {
+    if (__builtin_expect(!g_initialized || g_in_init, 0)) {
+        return (int)raw_syscall6(SYS_fstat, fd, (long)statbuf, 0, 0, 0, 0);
+    }
+    int rc = (int)raw_syscall6(SYS_fstat, fd, (long)statbuf, 0, 0, 0, 0);
+    if (rc == 0) {
+        spoof_stat_owner(statbuf);
+        if (is_dri_fd(fd)) spoof_dri_stat(statbuf);
+    }
+    return rc;
+}
+
+int fstat64(int fd, struct stat64 *statbuf) {
+    if (__builtin_expect(!g_initialized || g_in_init, 0)) {
+        return (int)raw_syscall6(SYS_fstat, fd, (long)statbuf, 0, 0, 0, 0);
+    }
+    int rc = (int)raw_syscall6(SYS_fstat, fd, (long)statbuf, 0, 0, 0, 0);
+    if (rc == 0) {
+        spoof_stat64_owner(statbuf);
+        if (is_dri_fd(fd)) spoof_dri_stat64(statbuf);
+    }
+    return rc;
+}
+
+/* ----------------------------------------------------------------------------
+ * statvfs / statfs
+ *
+ * The guest "/" is an alias for <ALW_LD_FAST_ROOT> which lives on the host
+ * /data partition (writable f2fs, ~223G). Without interception, statvfs("/")
+ * (and therefore `df -h /`, `fastfetch`, and `pacman` disk-space checks) hits
+ * the Android erofs system partition (671M, 100%, read-only) and reports the
+ * guest as full / read-only. Translate the path to the real backing root and
+ * clear ST_RDONLY so the guest sees a writable, correctly-sized filesystem.
+ * ---------------------------------------------------------------------------- */
+
+/* Returns the translated host path (via translate_path) or the original path
+ * if it is not under the guest root. Caller uses the returned pointer as the
+ * real path for the statvfs/statfs syscall. */
+static const char *statvfs_translate(const char *path, char *buf, size_t bufsz) {
+    if (!g_initialized || !path || path[0] != '/') return path;
+    return translate_path(path, buf, bufsz);
+}
+
+static int vfs_root_matches(const char *tp) {
+    if (!tp || !tp[0]) return 0;
+    if (g_profile_root_len > 0 && prefix_match(tp, g_profile_root, g_profile_root_len)) return 1;
+    if (g_fakefs_root[0] && prefix_match(tp, g_fakefs_root, strlen(g_fakefs_root))) return 1;
+    return 0;
+}
+
+int statvfs(const char *path, struct statvfs *buf) {
+    if (__builtin_expect(!g_initialized || g_in_init, 0)) {
+        if (real_statvfs) return real_statvfs(path, buf);
+        return (int)raw_syscall6(98, (long)path, (long)buf, 0, 0, 0, 0); /* SYS_statvfs */
+    }
+    char tbuf[PATH_MAX];
+    const char *tp = statvfs_translate(path, tbuf, sizeof(tbuf));
+    int rc;
+    if (real_statvfs) {
+        rc = real_statvfs(tp, buf);
+    } else {
+        rc = (int)raw_syscall6(98, (long)tp, (long)buf, 0, 0, 0, 0); /* SYS_statvfs */
+    }
+    if (rc == 0 && vfs_root_matches(tp)) {
+        buf->f_flag &= ~(unsigned long)ST_RDONLY;
+    }
+    return rc;
+}
+
+int statvfs64(const char *path, struct statvfs64 *buf) {
+    return statvfs(path, (struct statvfs *)buf);
+}
+
+int statfs(const char *path, struct statfs *buf) {
+    if (__builtin_expect(!g_initialized || g_in_init, 0)) {
+        if (real_statfs) return real_statfs(path, buf);
+        return (int)raw_syscall6(SYS_statfs, (long)path, (long)buf, 0, 0, 0, 0);
+    }
+    char tbuf[PATH_MAX];
+    const char *tp = statvfs_translate(path, tbuf, sizeof(tbuf));
+    int rc;
+    if (real_statfs) {
+        rc = real_statfs(tp, buf);
+    } else {
+        rc = (int)raw_syscall6(SYS_statfs, (long)tp, (long)buf, 0, 0, 0, 0);
+    }
+    if (rc == 0 && vfs_root_matches(tp)) {
+        buf->f_flags &= ~(unsigned int)ST_RDONLY;
+    }
+    return rc;
+}
+
+int statfs64(const char *path, struct statfs64 *buf) {
+    return statfs(path, (struct statfs *)buf);
+}
+
+int newfstatat(int dirfd, const char *pathname, struct stat *statbuf, int flags) {
+    if (__builtin_expect(!g_initialized || g_in_init, 0)) {
+        return (int)raw_syscall6(SYS_newfstatat, dirfd, (long)pathname, (long)statbuf, flags, 0, 0);
+    }
+    if (!real_readlinkat) real_readlinkat = dlsym(RTLD_NEXT, "readlinkat");
+    char buf[PATH_MAX];
+    const char *tpath = (pathname && pathname[0] == '/')
+                            ? ((flags & AT_SYMLINK_NOFOLLOW)
+                                   ? translate_path(pathname, buf, sizeof(buf))
+                                   : translate_path_follow(pathname, buf, sizeof(buf)))
+                            : pathname;
+    int rc = (int)raw_syscall6(SYS_newfstatat, dirfd, (long)tpath, (long)statbuf, flags, 0, 0);
+    if (rc == 0) {
+        spoof_stat_owner(statbuf);
+        if (is_dri_stat_target(pathname)) spoof_dri_stat(statbuf);
+    }
+    return rc;
+}
+
+int fstatat(int dirfd, const char *pathname, struct stat *statbuf, int flags) {
+    if (__builtin_expect(!g_initialized || g_in_init, 0)) {
+        return (int)raw_syscall6(SYS_newfstatat, dirfd, (long)pathname, (long)statbuf, flags, 0, 0);
+    }
+    if (!real_readlinkat) real_readlinkat = dlsym(RTLD_NEXT, "readlinkat");
+    char buf[PATH_MAX];
+    const char *tpath = (pathname && pathname[0] == '/')
+                            ? ((flags & AT_SYMLINK_NOFOLLOW)
+                                   ? translate_path(pathname, buf, sizeof(buf))
+                                   : translate_path_follow(pathname, buf, sizeof(buf)))
+                            : pathname;
+    int rc = (int)raw_syscall6(SYS_newfstatat, dirfd, (long)tpath, (long)statbuf, flags, 0, 0);
+    if (rc == 0) {
+        spoof_stat_owner(statbuf);
+        if (is_dri_stat_target(pathname)) spoof_dri_stat(statbuf);
+    }
+    return rc;
+}
+
+int fstatat64(int dirfd, const char *pathname, struct stat64 *statbuf, int flags) {
+    if (__builtin_expect(!g_initialized || g_in_init, 0)) {
+        return (int)raw_syscall6(SYS_newfstatat, dirfd, (long)pathname, (long)statbuf, flags, 0, 0);
+    }
+    resolve_syms();
+    char buf[PATH_MAX];
+    const char *tpath = (pathname && pathname[0] == '/')
+                            ? ((flags & AT_SYMLINK_NOFOLLOW)
+                                   ? translate_path(pathname, buf, sizeof(buf))
+                                   : translate_path_follow(pathname, buf, sizeof(buf)))
+                            : pathname;
+    int rc = (int)raw_syscall6(SYS_newfstatat, dirfd, (long)tpath, (long)statbuf, flags, 0, 0);
+    if (rc == 0) {
+        spoof_stat64_owner(statbuf);
+        if (is_dri_stat_target(pathname)) spoof_dri_stat64(statbuf);
+    }
+    return rc;
+}
+
+int statx(int dirfd, const char *pathname, int flags, unsigned int mask, struct statx *statxbuf) {
+    if (__builtin_expect(!g_initialized || g_in_init, 0)) {
+        return (int)raw_syscall6(SYS_statx, dirfd, (long)pathname, flags, mask, (long)statxbuf, 0);
+    }
+    if (!real_readlinkat) real_readlinkat = dlsym(RTLD_NEXT, "readlinkat");
+    char buf[PATH_MAX];
+    const char *tpath = (pathname && pathname[0] == '/')
+                            ? ((flags & AT_SYMLINK_NOFOLLOW)
+                                   ? translate_path(pathname, buf, sizeof(buf))
+                                   : translate_path_follow(pathname, buf, sizeof(buf)))
+                            : pathname;
+    int rc = (int)raw_syscall6(SYS_statx, dirfd, (long)tpath, flags, mask, (long)statxbuf, 0);
+    if (rc == 0 && statxbuf) {
+        if (g_real_uid == (uid_t)-1) {
+            g_real_uid = (uid_t)raw_syscall6(SYS_getuid, 0, 0, 0, 0, 0, 0);
+            g_real_gid = (gid_t)raw_syscall6(SYS_getgid, 0, 0, 0, 0, 0, 0);
+        }
+        if (statxbuf->stx_uid == g_real_uid) statxbuf->stx_uid = 0;
+        if (statxbuf->stx_gid == g_real_gid) statxbuf->stx_gid = 0;
+        if (is_dri_stat_target(pathname) || ((flags & AT_EMPTY_PATH) && is_dri_fd(dirfd))) {
+            statxbuf->stx_mode = (uint16_t)(S_IFCHR | 0666);
+            statxbuf->stx_rdev_major = DRI_DEV_MAJOR;
+            statxbuf->stx_rdev_minor = DRI_DEV_MINOR;
+        }
+    }
+    return rc;
+}
+
+
+int symlinkat(const char *target, int newdirfd, const char *linkpath) {
+    char buf[PATH_MAX];
+    const char *tlink = (linkpath && linkpath[0] == '/') ? translate_path(linkpath, buf, sizeof(buf)) : linkpath;
+    return (int)raw_syscall6(SYS_symlinkat, (long)target, newdirfd, (long)tlink, 0, 0, 0);
+}
+
+int symlink(const char *target, const char *linkpath) {
+    return symlinkat(target, AT_FDCWD, linkpath);
+}
+
+int chown(const char *pathname, uid_t owner, gid_t group) {
+    resolve_syms();
+    char buf[PATH_MAX];
+    const char *tpath = (pathname && pathname[0] == '/') ? translate_path_follow(pathname, buf, sizeof(buf)) : pathname;
+    if (real_syscall(SYS_fchownat, AT_FDCWD, tpath, (long)owner, (long)group, 0) == 0) return 0;
+    if (errno == EPERM || errno == EACCES) { errno = 0; return 0; }
+    return -1;
+}
+
+int fchown(int fd, uid_t owner, gid_t group) {
+    resolve_syms();
+    if (real_syscall(SYS_fchown, fd, (long)owner, (long)group) == 0) return 0;
+    if (errno == EPERM || errno == EACCES) { errno = 0; return 0; }
+    return -1;
+}
+
+int lchown(const char *pathname, uid_t owner, gid_t group) {
+    resolve_syms();
+    char buf[PATH_MAX];
+    const char *tpath = (pathname && pathname[0] == '/') ? translate_path(pathname, buf, sizeof(buf)) : pathname;
+    if (real_syscall(SYS_fchownat, AT_FDCWD, tpath, (long)owner, (long)group, AT_SYMLINK_NOFOLLOW) == 0) return 0;
+    if (errno == EPERM || errno == EACCES) { errno = 0; return 0; }
+    return -1;
+}
+
+int fchownat(int dirfd, const char *pathname, uid_t owner, gid_t group, int flags) {
+    resolve_syms();
+    char buf[PATH_MAX];
+    const char *tpath = (pathname && pathname[0] == '/') ? translate_path(pathname, buf, sizeof(buf)) : pathname;
+    if (real_syscall(SYS_fchownat, dirfd, tpath, (long)owner, (long)group, flags) == 0) return 0;
+    if (errno == EPERM || errno == EACCES) { errno = 0; return 0; }
+    return -1;
+}
+
+int chmod(const char *pathname, mode_t mode) {
+    resolve_syms();
+    char buf[PATH_MAX];
+    const char *tpath = (pathname && pathname[0] == '/') ? translate_path_follow(pathname, buf, sizeof(buf)) : pathname;
+    if (real_syscall(SYS_fchmodat, AT_FDCWD, tpath, (long)mode, 0) == 0) return 0;
+    if (errno == EPERM || errno == EACCES) { errno = 0; return 0; }
+    return -1;
+}
+
+int fchmod(int fd, mode_t mode) {
+    resolve_syms();
+    if (real_syscall(SYS_fchmod, fd, (long)mode) == 0) return 0;
+    if (errno == EPERM || errno == EACCES) { errno = 0; return 0; }
+    return -1;
+}
+
+int fchmodat(int dirfd, const char *pathname, mode_t mode, int flags) {
+    resolve_syms();
+    char buf[PATH_MAX];
+    const char *tpath = (pathname && pathname[0] == '/') ? translate_path(pathname, buf, sizeof(buf)) : pathname;
+    if (real_syscall(SYS_fchmodat, dirfd, tpath, (long)mode, flags) == 0) return 0;
+    if (errno == EPERM || errno == EACCES) { errno = 0; return 0; }
+    return -1;
+}
+
+
+int stat(const char *pathname, struct stat *statbuf) {
+    return fstatat(AT_FDCWD, pathname, statbuf, 0);
+}
+
+int lstat(const char *pathname, struct stat *statbuf) {
+    return fstatat(AT_FDCWD, pathname, statbuf, AT_SYMLINK_NOFOLLOW);
+}
+
+int stat64(const char *pathname, struct stat64 *statbuf) {
+    return fstatat64(AT_FDCWD, pathname, statbuf, 0);
+}
+
+int lstat64(const char *pathname, struct stat64 *statbuf) {
+    return fstatat64(AT_FDCWD, pathname, statbuf, AT_SYMLINK_NOFOLLOW);
+}
+
+int faccessat(int dirfd, const char *pathname, int mode, int flags) {
+    if (__builtin_expect(!g_initialized || g_in_init, 0)) {
+        return (int)raw_syscall6(SYS_faccessat2, dirfd, (long)pathname, mode, flags, 0, 0);
+    }
+    resolve_syms();
+    char buf[PATH_MAX];
+    const char *tpath = (pathname && pathname[0] == '/')
+                            ? ((flags & AT_SYMLINK_NOFOLLOW)
+                                   ? translate_path(pathname, buf, sizeof(buf))
+                                   : translate_path_follow(pathname, buf, sizeof(buf)))
+                            : pathname;
+    return (int)raw_syscall6(SYS_faccessat2, dirfd, (long)tpath, mode, flags, 0, 0);
+}
+
+int faccessat2(int dirfd, const char *pathname, int mode, int flags) {
+    if (__builtin_expect(!g_initialized || g_in_init, 0)) {
+        return (int)raw_syscall6(SYS_faccessat2, dirfd, (long)pathname, mode, flags, 0, 0);
+    }
+    char buf[PATH_MAX];
+    const char *tpath = (pathname && pathname[0] == '/')
+                            ? ((flags & AT_SYMLINK_NOFOLLOW)
+                                   ? translate_path(pathname, buf, sizeof(buf))
+                                   : translate_path_follow(pathname, buf, sizeof(buf)))
+                            : pathname;
+    return (int)raw_syscall6(SYS_faccessat2, dirfd, (long)tpath, mode, flags, 0, 0);
+}
+
+int access(const char *pathname, int mode) {
+    if (__builtin_expect(!g_initialized || g_in_init, 0)) {
+        return (int)raw_syscall6(SYS_faccessat, AT_FDCWD, (long)pathname, mode, 0, 0, 0);
+    }
+    if (!real_readlinkat) real_readlinkat = dlsym(RTLD_NEXT, "readlinkat");
+    char buf[PATH_MAX];
+    const char *tpath = translate_path_follow(pathname, buf, sizeof(buf));
+    return (int)raw_syscall6(SYS_faccessat, AT_FDCWD, (long)tpath, mode, 0, 0, 0);
+}
+
+int euidaccess(const char *pathname, int mode) {
+    return access(pathname, mode);
+}
+
+int eaccess(const char *pathname, int mode) {
+    return access(pathname, mode);
+}
+
+ssize_t readlinkat(int dirfd, const char *pathname, char *buf, size_t bufsiz) {
+    if (__builtin_expect(!g_initialized || g_in_init, 0)) {
+        return (ssize_t)raw_syscall6(SYS_readlinkat, dirfd, (long)pathname, (long)buf, (long)bufsiz, 0, 0);
+    }
+    if (is_proc_self_exe(pathname)) {
+        return handle_proc_self_exe(dirfd, pathname, buf, bufsiz);
+    }
+    char tbuf[PATH_MAX];
+    const char *tpath = (pathname && pathname[0] == '/')
+                            ? translate_path(pathname, tbuf, sizeof(tbuf))
+                            : pathname;
+    return (ssize_t)raw_syscall6(SYS_readlinkat, dirfd, (long)tpath, (long)buf, (long)bufsiz, 0, 0);
+}
+
+ssize_t readlink(const char *pathname, char *buf, size_t bufsiz) {
+    return readlinkat(AT_FDCWD, pathname, buf, bufsiz);
+}
+
+ssize_t __readlinkat_chk(int dirfd, const char *pathname, char *buf, size_t bufsiz, size_t buflen) {
+    (void)buflen;
+    return readlinkat(dirfd, pathname, buf, bufsiz);
+}
+
+ssize_t __readlink_chk(const char *pathname, char *buf, size_t bufsiz, size_t buflen) {
+    (void)buflen;
+    return readlinkat(AT_FDCWD, pathname, buf, bufsiz);
+}
+
+char *getcwd(char *buf, size_t size) {
+    resolve_syms();
+    char raw[PATH_MAX];
+    if (!real_getcwd(raw, sizeof(raw))) return NULL;
+    char vpath[PATH_MAX];
+    reverse_translate_path(raw, vpath, sizeof(vpath));
+    size_t vlen = strlen(vpath) + 1;
+    if (!buf) {
+        size_t alloc_sz = size > vlen ? size : vlen;
+        char *out = malloc(alloc_sz);
+        if (!out) {
+            errno = ENOMEM;
+            return NULL;
+        }
+        memcpy(out, vpath, vlen);
+        return out;
+    }
+    if (size < vlen) {
+        errno = ERANGE;
+        return NULL;
+    }
+    memcpy(buf, vpath, vlen);
+    return buf;
+}
+
+int chdir(const char *path) {
+    resolve_syms();
+    char buf[PATH_MAX];
+    const char *tpath = translate_path(path, buf, sizeof(buf));
+    int rc = real_chdir(tpath);
+    /* Host-absolute dirs outside the sysroot must not be rootfs-prefixed. */
+    if (rc != 0 && tpath != path && path && path[0] == '/') rc = real_chdir(path);
+    return rc;
+}
+
+int mkdirat(int dirfd, const char *pathname, mode_t mode) {
+    resolve_syms();
+    char buf[PATH_MAX];
+    const char *tpath = (pathname && pathname[0] == '/')
+                            ? translate_path(pathname, buf, sizeof(buf))
+                            : pathname;
+    return real_mkdirat(dirfd, tpath, mode);
+}
+
+int mkdir(const char *pathname, mode_t mode) {
+    resolve_syms();
+    char buf[PATH_MAX];
+    const char *tpath = translate_path(pathname, buf, sizeof(buf));
+    return real_mkdir(tpath, mode);
+}
+
+int unlinkat(int dirfd, const char *pathname, int flags) {
+    resolve_syms();
+    char buf[PATH_MAX];
+    const char *tpath = (pathname && pathname[0] == '/')
+                            ? translate_path(pathname, buf, sizeof(buf))
+                            : pathname;
+    return real_unlinkat(dirfd, tpath, flags);
+}
+
+int unlink(const char *pathname) {
+    resolve_syms();
+    char buf[PATH_MAX];
+    const char *tpath = translate_path(pathname, buf, sizeof(buf));
+    return real_unlink(tpath);
+}
+
+int shm_open(const char *name, int oflag, mode_t mode) {
+    resolve_syms();
+    if (!name || !name[0]) {
+        errno = EINVAL;
+        return -1;
+    }
+    while (*name == '/') name++;
+    char vpath[PATH_MAX], tbuf[PATH_MAX];
+    snprintf(vpath, sizeof(vpath), "/dev/shm/%s", name);
+    const char *tpath = translate_path(vpath, tbuf, sizeof(tbuf));
+    return real_openat(AT_FDCWD, tpath, oflag | O_CLOEXEC, mode);
+}
+
+int shm_unlink(const char *name) {
+    resolve_syms();
+    if (!name || !name[0]) {
+        errno = EINVAL;
+        return -1;
+    }
+    while (*name == '/') name++;
+    char vpath[PATH_MAX], tbuf[PATH_MAX];
+    snprintf(vpath, sizeof(vpath), "/dev/shm/%s", name);
+    const char *tpath = translate_path(vpath, tbuf, sizeof(tbuf));
+    return real_unlink(tpath);
+}
+
+int rmdir(const char *pathname) {
+    resolve_syms();
+    char buf[PATH_MAX];
+    const char *tpath = translate_path(pathname, buf, sizeof(buf));
+    return real_rmdir(tpath);
+}
+
+int renameat(int olddirfd, const char *oldpath, int newdirfd, const char *newpath) {
+    resolve_syms();
+    char obuf[PATH_MAX], nbuf[PATH_MAX];
+    const char *told = (oldpath && oldpath[0] == '/')
+                           ? translate_path(oldpath, obuf, sizeof(obuf))
+                           : oldpath;
+    const char *tnew = (newpath && newpath[0] == '/')
+                           ? translate_path(newpath, nbuf, sizeof(nbuf))
+                           : newpath;
+    return real_renameat(olddirfd, told, newdirfd, tnew);
+}
+
+int renameat2(int olddirfd, const char *oldpath, int newdirfd, const char *newpath, unsigned int flags) {
+    resolve_syms();
+    char obuf[PATH_MAX], nbuf[PATH_MAX];
+    const char *told = (oldpath && oldpath[0] == '/')
+                           ? translate_path(oldpath, obuf, sizeof(obuf))
+                           : oldpath;
+    const char *tnew = (newpath && newpath[0] == '/')
+                           ? translate_path(newpath, nbuf, sizeof(nbuf))
+                           : newpath;
+    if (real_renameat2) return real_renameat2(olddirfd, told, newdirfd, tnew, flags);
+    return (int)real_syscall(SYS_renameat2, olddirfd, told, newdirfd, tnew, flags);
+}
+
+int rename(const char *oldpath, const char *newpath) {
+    resolve_syms();
+    char obuf[PATH_MAX], nbuf[PATH_MAX];
+    const char *told = translate_path(oldpath, obuf, sizeof(obuf));
+    const char *tnew = translate_path(newpath, nbuf, sizeof(nbuf));
+    return real_rename(told, tnew);
+}
+
+static void sync_temp_suffix(char *orig, const char *translated) {
+    size_t olen = strlen(orig);
+    size_t tlen = strlen(translated);
+    if (olen >= 6 && tlen >= 6) {
+        /* Copy back the randomized suffix/filename tail of same length */
+        size_t copy_len = olen < tlen ? olen : tlen;
+        /* Only copy the randomized XXXXXX+suffix portion from the end */
+        const char *slash_o = strrchr(orig, '/');
+        const char *slash_t = strrchr(translated, '/');
+        if (slash_o && slash_t && strlen(slash_o) == strlen(slash_t)) {
+            memcpy((char *)slash_o, slash_t, strlen(slash_o));
+        } else if (copy_len >= 6) {
+            memcpy(orig + olen - 6, translated + tlen - 6, 6);
+        }
+    }
+}
+
+int mkstemp(char *tmpl) {
+    resolve_syms();
+    char buf[PATH_MAX];
+    const char *tp = translate_path(tmpl, buf, sizeof(buf));
+    if (tp == tmpl) return real_mkstemp(tmpl);
+    char mut[PATH_MAX];
+    snprintf(mut, sizeof(mut), "%s", tp);
+    int fd = real_mkstemp(mut);
+    if (fd >= 0) sync_temp_suffix(tmpl, mut);
+    return fd;
+}
+
+int mkstemp64(char *tmpl) {
+    resolve_syms();
+    char buf[PATH_MAX];
+    const char *tp = translate_path(tmpl, buf, sizeof(buf));
+    if (tp == tmpl) return real_mkstemp64 ? real_mkstemp64(tmpl) : real_mkstemp(tmpl);
+    char mut[PATH_MAX];
+    snprintf(mut, sizeof(mut), "%s", tp);
+    int fd = real_mkstemp64 ? real_mkstemp64(mut) : real_mkstemp(mut);
+    if (fd >= 0) sync_temp_suffix(tmpl, mut);
+    return fd;
+}
+
+int mkstemps(char *tmpl, int suffixlen) {
+    resolve_syms();
+    char buf[PATH_MAX];
+    const char *tp = translate_path(tmpl, buf, sizeof(buf));
+    if (tp == tmpl) return real_mkstemps(tmpl, suffixlen);
+    char mut[PATH_MAX];
+    snprintf(mut, sizeof(mut), "%s", tp);
+    int fd = real_mkstemps(mut, suffixlen);
+    if (fd >= 0) sync_temp_suffix(tmpl, mut);
+    return fd;
+}
+
+int mkstemps64(char *tmpl, int suffixlen) {
+    resolve_syms();
+    char buf[PATH_MAX];
+    const char *tp = translate_path(tmpl, buf, sizeof(buf));
+    if (tp == tmpl) return real_mkstemps64 ? real_mkstemps64(tmpl, suffixlen) : real_mkstemps(tmpl, suffixlen);
+    char mut[PATH_MAX];
+    snprintf(mut, sizeof(mut), "%s", tp);
+    int fd = real_mkstemps64 ? real_mkstemps64(mut, suffixlen) : real_mkstemps(mut, suffixlen);
+    if (fd >= 0) sync_temp_suffix(tmpl, mut);
+    return fd;
+}
+
+int mkostemp(char *tmpl, int flags) {
+    resolve_syms();
+    char buf[PATH_MAX];
+    const char *tp = translate_path(tmpl, buf, sizeof(buf));
+    if (tp == tmpl) return real_mkostemp(tmpl, flags);
+    char mut[PATH_MAX];
+    snprintf(mut, sizeof(mut), "%s", tp);
+    int fd = real_mkostemp(mut, flags);
+    if (fd >= 0) sync_temp_suffix(tmpl, mut);
+    return fd;
+}
+
+int mkostemp64(char *tmpl, int flags) {
+    resolve_syms();
+    char buf[PATH_MAX];
+    const char *tp = translate_path(tmpl, buf, sizeof(buf));
+    if (tp == tmpl) return real_mkostemp64 ? real_mkostemp64(tmpl, flags) : real_mkostemp(tmpl, flags);
+    char mut[PATH_MAX];
+    snprintf(mut, sizeof(mut), "%s", tp);
+    int fd = real_mkostemp64 ? real_mkostemp64(mut, flags) : real_mkostemp(mut, flags);
+    if (fd >= 0) sync_temp_suffix(tmpl, mut);
+    return fd;
+}
+
+char *mkdtemp(char *tmpl) {
+    resolve_syms();
+    char buf[PATH_MAX];
+    const char *tp = translate_path(tmpl, buf, sizeof(buf));
+    if (tp == tmpl) return real_mkdtemp(tmpl);
+    char mut[PATH_MAX];
+    snprintf(mut, sizeof(mut), "%s", tp);
+    char *res = real_mkdtemp(mut);
+    if (!res) return NULL;
+    sync_temp_suffix(tmpl, mut);
+    return tmpl;
+}
+
+
+/* ============================================================================
+ * Legacy glibc stat ABI compatibility (__xstat family).
+ * Older-ABI objects (and Qt/quickshell/kitty builds) bind to the versioned
+ * stat symbols instead of stat/lstat/fstatat. Route them through the same
+ * sysroot translation + symlink-following as the modern entry points so
+ * guest-absolute symlinks (e.g. /usr/bin/qs -> /usr/bin/quickshell) resolve
+ * against <ALW_LD_FAST_ROOT>, not the host root.
+ * ============================================================================ */
+#define _ALW_STAT_VER_LINUX 0
+
+int __xstat(int ver, const char *pathname, struct stat *statbuf) {
+    (void)ver;
+    return stat(pathname, statbuf);
+}
+int __lxstat(int ver, const char *pathname, struct stat *statbuf) {
+    (void)ver;
+    return lstat(pathname, statbuf);
+}
+int __fxstat(int ver, int fd, struct stat *statbuf) {
+    (void)ver;
+    return fstat(fd, statbuf);
+}
+int __fxstatat(int ver, int dirfd, const char *pathname, struct stat *statbuf, int flags) {
+    (void)ver;
+    return fstatat(dirfd, pathname, statbuf, flags);
+}
+int __xstat64(int ver, const char *pathname, struct stat64 *statbuf) {
+    (void)ver;
+    return stat64(pathname, statbuf);
+}
+int __lxstat64(int ver, const char *pathname, struct stat64 *statbuf) {
+    (void)ver;
+    return lstat64(pathname, statbuf);
+}
+int __fxstat64(int ver, int fd, struct stat64 *statbuf) {
+    (void)ver;
+    return fstat64(fd, statbuf);
+}
+int __fxstatat64(int ver, int dirfd, const char *pathname, struct stat64 *statbuf, int flags) {
+    (void)ver;
+    return fstatat64(dirfd, pathname, statbuf, flags);
+}
