@@ -65,6 +65,15 @@ static exec_kind_t inspect_executable(const char *host_path, char *interp_out, s
             }
         }
         close(fd);
+        if (has_pt_interp) {
+            /* Bun/Zig single-file binaries (e.g. opencode) issue inline svc #0
+             * statx/openat syscalls that bypass LD_PRELOAD; route via PRoot. */
+            const char *base = strrchr(host_path, '/');
+            base = base ? base + 1 : host_path;
+            if (strcmp(base, "opencode") == 0 || strcmp(base, "bun") == 0 || strcmp(base, "bunx") == 0) {
+                return EXEC_KIND_STATIC_ELF;
+            }
+        }
         return has_pt_interp ? EXEC_KIND_DYNAMIC_ELF : EXEC_KIND_STATIC_ELF;
     }
 
