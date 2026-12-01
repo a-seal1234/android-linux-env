@@ -25,6 +25,7 @@ class ProotRunner(
     val contributors: List<ProotLaunchContributor> = listOf(
         CorePinningContributor(dirs),
         SandboxIsolationContributor(dirs),
+        FuseSymlinkContributor(dirs, useHostDbPath = false),
         AngleBundleContributor(dirs, angleBundleManager)
     )
 ) {

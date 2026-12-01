@@ -6,18 +6,21 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.collectAsState
-import androidx.compose.runtime.getValue
-import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.unit.IntOffset
+import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
+import kotlin.math.roundToInt
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.window.Popup
@@ -64,8 +67,37 @@ fun SessionSurfaceScreen(
         }
     }
 
+    val context = LocalView.current.context
+    val hudPrefs = remember(context) {
+        context.getSharedPreferences("alw_hud_prefs", android.content.Context.MODE_PRIVATE)
+    }
+    var containerSize by remember { mutableStateOf(IntSize.Zero) }
+    var pillSize by remember { mutableStateOf(IntSize.Zero) }
+    var pillOffsetX by remember { mutableFloatStateOf(hudPrefs.getFloat("pill_offset_x", 0f)) }
+    var pillOffsetY by remember { mutableFloatStateOf(hudPrefs.getFloat("pill_offset_y", 0f)) }
+
+    fun clampOffsets(x: Float, y: Float, container: IntSize, pill: IntSize): Pair<Float, Float> {
+        val minX = -((container.width - pill.width).coerceAtLeast(0)).toFloat()
+        val maxY = ((container.height - pill.height).coerceAtLeast(0)).toFloat()
+        return x.coerceIn(minX, 0f) to y.coerceIn(0f, maxY)
+    }
+
+    fun persistOffsets(x: Float, y: Float) {
+        hudPrefs.edit()
+            .putFloat("pill_offset_x", x)
+            .putFloat("pill_offset_y", y)
+            .apply()
+    }
+
     Box(
-        modifier = Modifier.fillMaxSize()
+        modifier = Modifier
+            .fillMaxSize()
+            .onSizeChanged { newSize ->
+                containerSize = newSize
+                val (cx, cy) = clampOffsets(pillOffsetX, pillOffsetY, newSize, pillSize)
+                pillOffsetX = cx
+                pillOffsetY = cy
+            }
     ) {
         // Native Embedded Wayland SurfaceView
         AndroidView(
@@ -105,6 +137,7 @@ fun SessionSurfaceScreen(
         // Collapsible Floating Control Pill Overlay (hosted in Popup to float above SurfaceView)
         Popup(
             alignment = Alignment.TopEnd,
+            offset = IntOffset(pillOffsetX.roundToInt(), pillOffsetY.roundToInt()),
             properties = PopupProperties(focusable = false)
         ) {
             FloatingControlPill(
@@ -144,7 +177,25 @@ fun SessionSurfaceScreen(
                     // KEY_LEFTCTRL (29) with META_CTRL_ON when latched.
                     serverManager.sendKey(29, ctrlLatched, if (ctrlLatched) 0x1000 else 0)
                 },
-                modifier = Modifier.padding(16.dp)
+                onDrag = { delta ->
+                    val (cx, cy) = clampOffsets(
+                        pillOffsetX + delta.x,
+                        pillOffsetY + delta.y,
+                        containerSize,
+                        pillSize
+                    )
+                    pillOffsetX = cx
+                    pillOffsetY = cy
+                    persistOffsets(cx, cy)
+                },
+                modifier = Modifier
+                    .padding(16.dp)
+                    .onSizeChanged { newSize ->
+                        pillSize = newSize
+                        val (cx, cy) = clampOffsets(pillOffsetX, pillOffsetY, containerSize, newSize)
+                        pillOffsetX = cx
+                        pillOffsetY = cy
+                    }
             )
         }
     }

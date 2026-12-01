@@ -124,4 +124,43 @@ class FakeFsManagerTest {
         assertFalse(guestPaths.contains("/proc/loadavg"))
         assertFalse(guestPaths.contains("/proc/version"))
     }
+
+    @Test
+    fun testResolvConfPrefersProviderAndDeduplicatesWithFallback() {
+        val manager = FakeFsManager(
+            baseDir = baseDir,
+            dnsServersProvider = { listOf("192.168.51.1", "1.1.1.1", " 192.168.51.1 ", "127.0.0.1", "") }
+        )
+        manager.materialize()
+
+        val lines = manager.etcResolvConf.readLines()
+        assertEquals(
+            listOf(
+                "nameserver 192.168.51.1",
+                "nameserver 1.1.1.1",
+                "nameserver 8.8.8.8"
+            ),
+            lines
+        )
+    }
+
+    @Test
+    fun testResolvConfFallsBackWhenProviderEmptyOrThrows() {
+        val emptyManager = FakeFsManager(baseDir = baseDir, dnsServersProvider = { emptyList() })
+        emptyManager.materialize()
+        assertEquals(
+            listOf("nameserver 1.1.1.1", "nameserver 8.8.8.8"),
+            emptyManager.etcResolvConf.readLines()
+        )
+
+        val throwingManager = FakeFsManager(
+            baseDir = baseDir,
+            dnsServersProvider = { throw IllegalStateException("network unavailable") }
+        )
+        throwingManager.materialize()
+        assertEquals(
+            listOf("nameserver 1.1.1.1", "nameserver 8.8.8.8"),
+            throwingManager.etcResolvConf.readLines()
+        )
+    }
 }

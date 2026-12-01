@@ -503,6 +503,21 @@ if [ "${'$'}has_userdatadir" -eq 0 ] && [ "${'$'}(id -u 2>/dev/null || echo 0)" 
     esac
 fi
 
+# LD_FAST only: glibc's stub resolver reads /etc/resolv.conf through inlined
+# syscall instructions that LD_PRELOAD cannot trap, so it falls back to the
+# built-in 127.0.0.1:53 nameserver and every lookup fails with
+# ERR_NAME_NOT_RESOLVED (the URL bar updates but pages never load). Chromium's
+# own AsyncDns client reads resolv.conf with plain open(), which the preload
+# DOES translate, so DNS works again. PRoot needs no such flag: ptrace traps the
+# resolver's syscalls directly. Electron/`code` share the same stack.
+case "$binaryName" in
+    chromium|google-chrome|google-chrome-stable|brave|brave-browser)
+        if [ -n "${'$'}ALW_LD_FAST_ACTIVE" ]; then
+            EXTRA_ARGS="${'$'}EXTRA_ARGS --enable-features=AsyncDns --dns-over-https-mode=off"
+        fi
+        ;;
+esac
+
 # TASK-040: Delegate to alw-app-exec for crash isolation if ALW_ISOLATED is not set
 if [ -z "${'$'}ALW_ISOLATED" ] && [ -x /usr/local/bin/alw-app-exec ]; then
     export ALW_ISOLATED=1
@@ -567,8 +582,15 @@ exec alw-gui-run "${'$'}@"
 # bridge owns wayland-0 while the compositor takes the next free name; resolve the
 # newest compositor socket explicitly before exec.
 RUNTIME="${'$'}{XDG_RUNTIME_DIR:-/tmp/rt}"
-if [ -z "${'$'}WAYLAND_DISPLAY" ] || [ ! -S "${'$'}RUNTIME/${'$'}WAYLAND_DISPLAY" ]; then
-    SOCK="$(ls -t "${'$'}RUNTIME"/wayland-* 2>/dev/null | grep -v '\\.lock${'$'}' | head -1)"
+# Re-resolve WAYLAND_DISPLAY when it is empty, its socket is missing, OR it points
+# at the OUTER Android bridge socket (wayland-0). The nested compositor (Hyprland)
+# takes the next free name (wayland-1+); children must target THAT socket, not the
+# bridge. Prefer the newest non-wayland-0 compositor socket.
+if [ -z "${'$'}WAYLAND_DISPLAY" ] || [ ! -S "${'$'}RUNTIME/${'$'}WAYLAND_DISPLAY" ] || [ "${'$'}WAYLAND_DISPLAY" = "wayland-0" ]; then
+    SOCK="$(ls -t "${'$'}RUNTIME"/wayland-* 2>/dev/null | grep -v '\\.lock${'$'}' | grep -v '/wayland-0${'$'}' | head -1)"
+    if [ -z "${'$'}SOCK" ]; then
+        SOCK="$(ls -t "${'$'}RUNTIME"/wayland-* 2>/dev/null | grep -v '\\.lock${'$'}' | head -1)"
+    fi
     if [ -n "${'$'}SOCK" ]; then
         WAYLAND_DISPLAY="$(basename "${'$'}SOCK")"
         export WAYLAND_DISPLAY
@@ -594,6 +616,47 @@ case "${'$'}1" in
 esac
 
 exec "${'$'}@"
+"""
+
+    /**
+     * kitty shim (precedes /usr/bin in PATH).
+     *
+     * Under LD_FAST, kitty's Go helper `kitten` bypasses the ld_fast exec router
+     * (Go issues raw execve syscalls), so two of its codepaths break:
+     *
+     *  * `kitten __watch_conf__ ...` stats the *virtual* config path
+     *    (/home/alw/.config/kitty/kitty.conf) which does not exist on the host and
+     *    aborts with "No directories to watch provided", killing kitty at startup.
+     *  * `kitten run-shell ...` execs /bin/sh without translation, so Android's
+     *    bionic linker tries to load the guest libc and dies with
+     *    "CANNOT LINK EXECUTABLE ... has bad ELF magic".
+     *
+     * Disabling the config watcher (auto_reload_config=-1) and kitty's
+     * shell-integration wrapper (shell_integration=disabled) avoids both, and
+     * kitty then spawns the shell directly through the ld_fast router. The user's
+     * own kitty.conf is left untouched; these are command-line overrides only and
+     * are skipped when the user already passed the same option.
+     */
+    const val KITTY_SHIM = """#!/bin/sh
+# ALW LD_FAST kitty shim: bypass kitty's Go `kitten` helper paths that break under
+# the ld_fast preload (Go bypasses the exec router). See RiceShimGenerator.KITTY_SHIM.
+case "${'$'}1" in
+    +*) exec /usr/bin/kitty "${'$'}@";;
+esac
+case " ${'$'}* " in
+    *" --version "*|*" --help "*|*" -h "*|*" --debug-config "*) exec /usr/bin/kitty "${'$'}@";;
+esac
+has_si=0
+has_reload=0
+for a in "${'$'}@"; do
+    case "${'$'}a" in
+        shell_integration=*|--shell-integration=*) has_si=1;;
+        auto_reload_config=*|--auto-reload-config=*) has_reload=1;;
+    esac
+done
+if [ "${'$'}has_reload" = 0 ]; then set -- -o auto_reload_config=-1 "${'$'}@"; fi
+if [ "${'$'}has_si" = 0 ]; then set -- -o shell_integration=disabled "${'$'}@"; fi
+exec /usr/bin/kitty "${'$'}@"
 """
 
     const val ALW_HOST_QUERY_SHIM = """#!/bin/sh
@@ -1001,6 +1064,7 @@ exec "${'$'}@"
             "xdg-open" to XDG_OPEN_SHIM,
             "alw-host-query" to ALW_HOST_QUERY_SHIM,
             "alw-gui-run" to ALW_GUI_RUN_SHIM,
+            "kitty" to KITTY_SHIM,
             "brightnessctl" to BRIGHTNESSCTL_SHIM,
             "wpctl" to WPCTL_SHIM,
             "pamixer" to PAMIXER_SHIM,

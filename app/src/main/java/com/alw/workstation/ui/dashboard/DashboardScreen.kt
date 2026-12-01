@@ -92,6 +92,7 @@ fun DashboardScreen(
                 onEdit = {
                     onOpenConfigurator(state.activeProfile?.id)
                 },
+                onToggleBackend = { viewModel.toggleExecutionBackend() },
                 onCloseAllSessions = onCloseAllSessions
             )
 
@@ -324,6 +325,7 @@ fun ActiveProfileHeroCard(
     onLaunch: () -> Unit,
     onOpenTerminal: () -> Unit = {},
     onEdit: () -> Unit = {},
+    onToggleBackend: () -> Unit = {},
     onCloseAllSessions: () -> Unit = {}
 ) {
     Card(
@@ -357,6 +359,9 @@ fun ActiveProfileHeroCard(
                 }
 
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedButton(onClick = onToggleBackend) {
+                        Text(profile?.executionBackend?.name ?: "PROOT")
+                    }
                     OutlinedButton(onClick = onEdit) {
                         Text("Configure")
                     }

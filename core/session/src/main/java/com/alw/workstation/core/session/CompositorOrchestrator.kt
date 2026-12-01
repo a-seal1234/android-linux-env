@@ -75,9 +75,15 @@ class CompositorOrchestrator(
 
         val uptime = timeProvider() - startTime
 
-        // 4. Early-crash / non-zero exit detection for Hyprland
+        // 4. Early-crash detection for Hyprland.
+        //
+        // Only a *non-zero* exit inside the crash window is a real compositor crash.
+        // A clean `exitCode == 0` means the session ended deliberately (user quit,
+        // shutdown, or the app tearing the tree down) and must never trigger Safe
+        // Mode — doing so silently replaced a working LD_FAST Hyprland desktop with
+        // LabWC whenever the compositor exited before the window elapsed.
         val isHyprland = profile.compositor.type == StackProfile.CompositorType.HYPRLAND
-        val isCrashOrEarlyExit = exitCode != 0 || uptime < crashWindowMillis
+        val isCrashOrEarlyExit = exitCode != 0 && uptime < crashWindowMillis
 
         if (isHyprland && isCrashOrEarlyExit) {
             val reason = "Hyprland terminated prematurely (exitCode=$exitCode, uptime=${uptime}ms). Automatically activating LabWC Safe Mode."

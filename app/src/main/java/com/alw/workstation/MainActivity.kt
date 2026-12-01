@@ -122,10 +122,15 @@ class MainActivity : ComponentActivity() {
         profileRepository = ProfileRepository(filesDir)
         sessionController = SessionController(profileRepository)
 
-        prootRunner = ProotRunner(dirs)
+        val fakeFsManager = com.alw.workstation.core.proot.fakefs.FakeFsManager(
+            dirs = dirs,
+            dnsServersProvider = ::resolveActiveDnsServers
+        )
+        prootRunner = ProotRunner(dirs, fakeFsManager = fakeFsManager)
+        val ldFastRunner = com.alw.workstation.core.proot.LdFastRunner(dirs, fakeFsManager = fakeFsManager)
         processManager = ProotProcessManager()
         provisioner = ArchProvisioner(dirs, rootfsManager, prootRunner, processManager)
-        sessionLauncher = com.alw.workstation.launcher.PtySessionLauncher(prootRunner)
+        sessionLauncher = com.alw.workstation.launcher.PtySessionLauncher(prootRunner, ldFastRunner)
         orchestrator = CompositorOrchestrator(sessionController, sessionLauncher)
 
         audioBridgeManager = AudioBridgeManager()
@@ -171,6 +176,7 @@ class MainActivity : ComponentActivity() {
             audioBridgeManager = audioBridgeManager,
             shizukuManager = shizukuCompanionManager,
             serverManager = serverManager,
+            inputDispatcher = inputDispatcher,
             appContext = applicationContext,
             sessionWindowProvider = { window },
             guestProcessReaper = com.alw.workstation.core.session.GuestProcessReaper(),
@@ -288,6 +294,21 @@ class MainActivity : ComponentActivity() {
             dashboardViewModel.destroy()
         }
         shizukuCompanionManager.unregisterListeners()
+    }
+
+    /**
+     * Queries Android's active network LinkProperties for DNS servers so guest
+     * `/etc/resolv.conf` uses the live network's resolvers before public fallbacks.
+     */
+    private fun resolveActiveDnsServers(): List<String> = try {
+        val cm = getSystemService(android.net.ConnectivityManager::class.java)
+        val network = cm?.activeNetwork
+        val linkProps = if (network != null) cm.getLinkProperties(network) else null
+        linkProps?.dnsServers
+            ?.mapNotNull { it.hostAddress?.substringBefore('%') }
+            .orEmpty()
+    } catch (_: Throwable) {
+        emptyList()
     }
 }
 

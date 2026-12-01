@@ -91,13 +91,81 @@ class InputDispatcherTest {
         assertTrue(handled)
 
         // Verify relative pointer deltas and buttons received
+        // (no scale configured -> default 1.0, so raw pixels pass through unchanged)
         assertEquals(14.5f, serverManager.mockPointer.dx, 0.001f)
         assertEquals(-8.2f, serverManager.mockPointer.dy, 0.001f)
-        assertEquals(MotionEvent.BUTTON_PRIMARY, serverManager.mockPointer.buttonMask)
+        // Wayland receives Linux evdev BTN_LEFT (272), not the raw Android bit (1).
+        assertEquals(272, serverManager.mockPointer.buttonMask)
 
         // Strict layer separation: tablet and touch received NOTHING
         assertFalse(serverManager.mockTablet.isDown)
         assertEquals(0, serverManager.mockTouchEvents.size)
+    }
+
+    @Test
+    fun testMouseRelativeDeltasDividedBySurfaceScale() {
+        dispatcher.configureSurfaceScale(1.6f)
+        val mockEvent = mock(MotionEvent::class.java)
+        `when`(mockEvent.getToolType(0)).thenReturn(MotionEvent.TOOL_TYPE_MOUSE)
+        `when`(mockEvent.getAxisValue(MotionEvent.AXIS_RELATIVE_X)).thenReturn(16.0f)
+        `when`(mockEvent.getAxisValue(MotionEvent.AXIS_RELATIVE_Y)).thenReturn(-8.0f)
+        `when`(mockEvent.buttonState).thenReturn(0)
+
+        dispatcher.handleMotionEvent(mockEvent, 3200, 2136)
+
+        // Relative deltas arrive in View pixels and must be divided by scale so they
+        // share the guest logical space with absolute coords (no 1.6x drift).
+        assertEquals(10.0f, serverManager.mockPointer.dx, 0.001f)
+        assertEquals(-5.0f, serverManager.mockPointer.dy, 0.001f)
+    }
+
+    @Test
+    fun testMouseSourceFingerToolTypeRoutedToPointerPath() {
+        dispatcher.configureSurfaceScale(1.6f)
+        // A mouse driver that reports TOOL_TYPE_FINGER but carries SOURCE_MOUSE.
+        val mockEvent = mock(MotionEvent::class.java)
+        `when`(mockEvent.getToolType(0)).thenReturn(MotionEvent.TOOL_TYPE_FINGER)
+        `when`(mockEvent.getAxisValue(MotionEvent.AXIS_RELATIVE_X)).thenReturn(0f)
+        `when`(mockEvent.getAxisValue(MotionEvent.AXIS_RELATIVE_Y)).thenReturn(0f)
+        `when`(mockEvent.x).thenReturn(800f)
+        `when`(mockEvent.y).thenReturn(600f)
+        `when`(mockEvent.buttonState).thenReturn(MotionEvent.BUTTON_PRIMARY)
+        `when`(mockEvent.actionMasked).thenReturn(MotionEvent.ACTION_DOWN)
+        `when`(mockEvent.actionIndex).thenReturn(0)
+        `when`(mockEvent.pointerCount).thenReturn(1)
+        `when`(mockEvent.isFromSource(android.view.InputDevice.SOURCE_MOUSE)).thenReturn(true)
+
+        val handled = dispatcher.handleMotionEvent(mockEvent, 3200, 2136)
+        assertTrue(handled)
+
+        // Routed through the pointer path: coords divided by scale, button -> BTN_LEFT (272).
+        assertEquals(500f, serverManager.mockPointer.x, 0.001f)
+        assertEquals(375f, serverManager.mockPointer.y, 0.001f)
+        assertEquals(272, serverManager.mockPointer.buttonMask)
+        // Must NOT fall into the touch path.
+        assertEquals(0, serverManager.mockTouchEvents.size)
+    }
+
+    @Test
+    fun testRealFingerTouchStillDispatchedToTouchPath() {
+        dispatcher.configureSurfaceScale(1.6f)
+        val mockEvent = mock(MotionEvent::class.java)
+        `when`(mockEvent.getToolType(0)).thenReturn(MotionEvent.TOOL_TYPE_FINGER)
+        `when`(mockEvent.actionMasked).thenReturn(MotionEvent.ACTION_DOWN)
+        `when`(mockEvent.actionIndex).thenReturn(0)
+        `when`(mockEvent.pointerCount).thenReturn(1)
+        `when`(mockEvent.getPointerId(0)).thenReturn(1)
+        `when`(mockEvent.getX(0)).thenReturn(320f)
+        `when`(mockEvent.getY(0)).thenReturn(240f)
+        `when`(mockEvent.isFromSource(android.view.InputDevice.SOURCE_MOUSE)).thenReturn(false)
+
+        dispatcher.handleMotionEvent(mockEvent, 3200, 2136)
+
+        // A real finger still goes to the touch path (raw view pixels, pointer driven).
+        assertEquals(1, serverManager.mockTouchEvents.size)
+        assertEquals(320f, serverManager.mockTouchEvents[0].x, 0.001f)
+        assertEquals(240f, serverManager.mockTouchEvents[0].y, 0.001f)
+        assertEquals(1, serverManager.mockPointer.buttonMask)
     }
 
     @Test
@@ -144,9 +212,65 @@ class InputDispatcherTest {
         val handled = dispatcher.handleMotionEvent(mockEvent, 1920, 1080)
         assertTrue(handled)
 
+        // No scale configured -> raw pixels pass through (scale defaults to 1.0).
         assertEquals(450f, serverManager.mockPointer.x, 0.001f)
         assertEquals(650f, serverManager.mockPointer.y, 0.001f)
-        assertEquals(MotionEvent.BUTTON_PRIMARY, serverManager.mockPointer.buttonMask)
+        assertEquals(272, serverManager.mockPointer.buttonMask)
+    }
+
+    @Test
+    fun testMouseAbsoluteCoordinatesDividedBySurfaceScale() {
+        dispatcher.configureSurfaceScale(1.6f)
+        val mockEvent = mock(MotionEvent::class.java)
+        `when`(mockEvent.getToolType(0)).thenReturn(MotionEvent.TOOL_TYPE_MOUSE)
+        `when`(mockEvent.getAxisValue(MotionEvent.AXIS_RELATIVE_X)).thenReturn(0f)
+        `when`(mockEvent.getAxisValue(MotionEvent.AXIS_RELATIVE_Y)).thenReturn(0f)
+        `when`(mockEvent.x).thenReturn(1600f)
+        `when`(mockEvent.y).thenReturn(800f)
+        `when`(mockEvent.buttonState).thenReturn(0)
+        `when`(mockEvent.actionMasked).thenReturn(MotionEvent.ACTION_HOVER_MOVE)
+
+        dispatcher.handleMotionEvent(mockEvent, 3200, 2136)
+
+        // View pixel 1600 / 1.6 = guest logical 1000 (Hyprland advertises 3200 @ 1.6).
+        assertEquals(1000f, serverManager.mockPointer.x, 0.001f)
+        assertEquals(500f, serverManager.mockPointer.y, 0.001f)
+    }
+
+    @Test
+    fun testMouseSecondaryButtonMapsToBtnRight() {
+        val mockEvent = mock(MotionEvent::class.java)
+        `when`(mockEvent.getToolType(0)).thenReturn(MotionEvent.TOOL_TYPE_MOUSE)
+        `when`(mockEvent.getAxisValue(MotionEvent.AXIS_RELATIVE_X)).thenReturn(0f)
+        `when`(mockEvent.getAxisValue(MotionEvent.AXIS_RELATIVE_Y)).thenReturn(0f)
+        `when`(mockEvent.x).thenReturn(10f)
+        `when`(mockEvent.y).thenReturn(10f)
+        `when`(mockEvent.buttonState).thenReturn(MotionEvent.BUTTON_SECONDARY)
+        `when`(mockEvent.actionMasked).thenReturn(MotionEvent.ACTION_BUTTON_PRESS)
+
+        dispatcher.handleMotionEvent(mockEvent, 1920, 1080)
+
+        // Wayland wants evdev BTN_RIGHT (273), not the raw Android bit (2).
+        assertEquals(273, serverManager.mockPointer.buttonMask)
+    }
+
+    @Test
+    fun testMouseScrollDoesNotEmitButtonOrTouch() {
+        val mockEvent = mock(MotionEvent::class.java)
+        `when`(mockEvent.getToolType(0)).thenReturn(MotionEvent.TOOL_TYPE_MOUSE)
+        `when`(mockEvent.getAxisValue(MotionEvent.AXIS_RELATIVE_X)).thenReturn(0f)
+        `when`(mockEvent.getAxisValue(MotionEvent.AXIS_RELATIVE_Y)).thenReturn(0f)
+        `when`(mockEvent.getAxisValue(MotionEvent.AXIS_VSCROLL)).thenReturn(-3f)
+        `when`(mockEvent.x).thenReturn(10f)
+        `when`(mockEvent.y).thenReturn(10f)
+        `when`(mockEvent.buttonState).thenReturn(0)
+        `when`(mockEvent.actionMasked).thenReturn(MotionEvent.ACTION_SCROLL)
+
+        dispatcher.handleMotionEvent(mockEvent, 1920, 1080)
+
+        // A wheel tick must never be re-interpreted as a click or a touch.
+        assertEquals(0, serverManager.mockPointer.buttonMask)
+        assertEquals(0, serverManager.mockTouchEvents.size)
     }
 
     @Test

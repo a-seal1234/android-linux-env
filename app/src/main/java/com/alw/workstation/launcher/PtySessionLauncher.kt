@@ -3,6 +3,7 @@ package com.alw.workstation.launcher
 import android.os.ParcelFileDescriptor
 import android.util.Log
 import com.alw.workstation.bridge.wayland.PtyBridge
+import com.alw.workstation.core.proot.LdFastRunner
 import com.alw.workstation.core.proot.ProotRunner
 import com.alw.workstation.core.session.SessionProcessLauncher
 import com.alw.workstation.core.session.model.StackProfile
@@ -21,11 +22,42 @@ import java.io.FileInputStream
  * signal handlers and LD_PRELOAD namespaces, preventing premature exit code 255 crashes.
  */
 class PtySessionLauncher(
-    private val runner: ProotRunner
+    private val runner: ProotRunner,
+    private val ldFastRunner: LdFastRunner? = null
 ) : SessionProcessLauncher {
 
     companion object {
         private const val TAG = "ALW::PtySessionLauncher"
+        private const val BRIDGE_SOCKET_NAME = "wayland-0"
+        private const val BRIDGE_READY_TIMEOUT_MS = 3000L
+    }
+
+    /**
+     * Blocks until the native bridge has actually bound `<runtime>/wayland-0`.
+     *
+     * `WaylandServerManager.startServer()` returns as soon as the JNI call returns,
+     * but the compositor it is about to spawn calls `wl_display_connect()` almost
+     * immediately. Under `ld_fast` (~4.5x faster startup than PRoot) the compositor
+     * wins that race and Aquamarine aborts with `wl_display_connect failed`, which
+     * `CompositorOrchestrator` then misreads as an early crash and falls back to
+     * LabWC. Polling for the listening socket here removes the race without
+     * touching the bridge singleton's lifecycle.
+     */
+    private suspend fun waitForBridgeSocket(runtimeDir: File) {
+        val socket = File(runtimeDir, BRIDGE_SOCKET_NAME)
+        val deadline = System.currentTimeMillis() + BRIDGE_READY_TIMEOUT_MS
+        while (System.currentTimeMillis() < deadline) {
+            if (socket.exists()) {
+                Log.i(TAG, "Wayland bridge socket ready: ${socket.absolutePath}")
+                return
+            }
+            delay(50)
+        }
+        Log.w(
+            TAG,
+            "Wayland bridge socket ${socket.absolutePath} not ready after " +
+                "${BRIDGE_READY_TIMEOUT_MS}ms; launching compositor anyway"
+        )
     }
 
     override suspend fun launchProcess(
@@ -34,8 +66,14 @@ class PtySessionLauncher(
         onStdoutLine: (String) -> Unit,
         onStderrLine: (String) -> Unit
     ): Int = withContext(Dispatchers.IO) {
-        val cmd = runner.buildLaunchCommand(profile, sessionRuntimeDir)
-        Log.i(TAG, "Launching session compositor via PtyBridge: ${cmd.binary} (args: ${cmd.arguments.size})")
+        val useLdFast = profile.executionBackend == StackProfile.ExecutionBackend.LD_FAST && ldFastRunner != null
+        val cmd = if (useLdFast) {
+            ldFastRunner!!.buildLaunchCommand(profile, sessionRuntimeDir)
+        } else {
+            runner.buildLaunchCommand(profile, sessionRuntimeDir)
+        }
+        waitForBridgeSocket(sessionRuntimeDir)
+        Log.i(TAG, "Launching session compositor (${profile.executionBackend}) via PtyBridge: ${cmd.binary} (args: ${cmd.arguments.size})")
 
         val result = PtyBridge.forkSubprocess(
             command = cmd.binary,

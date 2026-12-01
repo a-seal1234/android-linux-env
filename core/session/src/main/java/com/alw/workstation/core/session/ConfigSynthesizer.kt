@@ -93,6 +93,14 @@ object ConfigSynthesizer {
             appendLine()
             appendLine("hl.monitor({ output = \"\", mode = \"preferred\", position = \"auto\", scale = \"$scale\" })")
             appendLine()
+            // WAYLAND_DISPLAY MUST stay wayland-0 here: `hl.env()` calls setenv() while
+            // Hyprland parses this config, and ConfigManager is initialized BEFORE
+            // Aquamarine starts. Setting wayland-1 here makes Hyprland's own nested
+            // Wayland backend connect to its own not-yet-created socket instead of the
+            // Android bridge's wayland-0, aborting with `wl_display_connect failed`
+            // (verified on-device via the libvfs_preload connect() trace). Children
+            // (kitty, quickshell, hyprpaper) are re-resolved to Hyprland's socket by
+            // the `alw-gui-run` shim, which already skips wayland-0.
             appendLine("hl.env(\"WAYLAND_DISPLAY\", \"wayland-0\")")
             appendLine("hl.env(\"XDG_CURRENT_DESKTOP\", \"Hyprland\")")
             appendLine("hl.env(\"ELECTRON_OZONE_PLATFORM_HINT\", \"wayland\")")

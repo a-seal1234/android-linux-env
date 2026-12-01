@@ -51,6 +51,7 @@ class DashboardViewModel(
     val audioBridgeManager: AudioBridgeManager = AudioBridgeManager(),
     val shizukuManager: ShizukuCompanionManager? = null,
     val serverManager: com.alw.workstation.bridge.wayland.WaylandServerManager? = null,
+    private val inputDispatcher: com.alw.workstation.bridge.wayland.InputDispatcher? = null,
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
     private val mainDispatcher: CoroutineDispatcher = Dispatchers.Main,
     private val appContext: Context? = null,
@@ -321,6 +322,9 @@ class DashboardViewModel(
 
         // Start Wayland protocol server
         serverManager?.startServer(runtimeDir, width, height, scale)
+        // Mouse absolute coordinates arrive in View pixels while the guest compositor
+        // advertises a logical size of width/scale; tell the dispatcher the divisor.
+        inputDispatcher?.configureSurfaceScale(scale)
 
         // Start audio bridge and attach to session (one live collector per session launch)
         audioCoordinateJob?.cancel()
@@ -531,6 +535,19 @@ class DashboardViewModel(
         val safeProfile = StackProfile.safeModeProfile()
         profileRepository.saveProfile(safeProfile)
         _uiState.update { it.copy(activeProfile = safeProfile) }
+        refresh()
+    }
+
+    fun toggleExecutionBackend() {
+        val currentProfile = _uiState.value.activeProfile ?: StackProfile.defaultArchXiaomiPad8()
+        val nextBackend = if (currentProfile.executionBackend == StackProfile.ExecutionBackend.PROOT) {
+            StackProfile.ExecutionBackend.LD_FAST
+        } else {
+            StackProfile.ExecutionBackend.PROOT
+        }
+        val updated = currentProfile.copy(executionBackend = nextBackend)
+        profileRepository.saveProfile(updated)
+        _uiState.update { it.copy(activeProfile = updated) }
         refresh()
     }
 

@@ -17,8 +17,23 @@ data class StackProfile(
     val display: DisplayConfig,
     val storage: StorageConfig,
     val input: InputConfig,
-    val emulation: EmulationConfig = EmulationConfig()
+    val emulation: EmulationConfig = EmulationConfig(),
+    val executionBackend: ExecutionBackend = ExecutionBackend.PROOT
 ) {
+    enum class ExecutionBackend {
+        PROOT,
+        LD_FAST;
+
+        companion object {
+            fun fromString(value: String?): ExecutionBackend {
+                if (value == null) return PROOT
+                return when (value.trim().uppercase()) {
+                    "LD_FAST", "LD-FAST", "LDFAST" -> LD_FAST
+                    else -> PROOT
+                }
+            }
+        }
+    }
     data class DistroConfig(
         val rootfsId: String,
         val architecture: String = "aarch64",
@@ -205,6 +220,7 @@ data class StackProfile(
                     put("customInterpreterPath", emulation.customInterpreterPath)
                 }
             })
+            put("executionBackend", executionBackend.name.lowercase())
         }
     }
 
@@ -308,7 +324,8 @@ data class StackProfile(
                     thunkLibsEnabled = emuObj?.optBoolean("thunkLibsEnabled", true) ?: true,
                     overlayVersion = emuObj?.optString("overlayVersion", "fex-2412") ?: "fex-2412",
                     customInterpreterPath = emuObj?.optString("customInterpreterPath")?.takeIf { it.isNotBlank() }
-                )
+                ),
+                executionBackend = ExecutionBackend.fromString(json.optString("executionBackend", "proot"))
             )
         }
 

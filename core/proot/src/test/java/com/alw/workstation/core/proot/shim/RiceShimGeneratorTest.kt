@@ -1,6 +1,7 @@
 package com.alw.workstation.core.proot.shim
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Rule
@@ -42,6 +43,7 @@ class RiceShimGeneratorTest {
             "alw-app-exec",
             "xdg-open",
             "alw-host-query",
+            "kitty",
             "brightnessctl",
             "wpctl",
             "pamixer",
@@ -84,6 +86,29 @@ class RiceShimGeneratorTest {
         assertTrue(shim.contains("sysmem,noubwc"))
         assertTrue(shim.contains("ALW_GL_BACKEND=zink"))
         assertTrue(shim.contains("ANGLE_DEFAULT_PLATFORM=vulkan"))
+    }
+
+    @Test
+    fun testKittyShimDisablesBrokenKittenPaths() {
+        val shim = RiceShimGenerator.KITTY_SHIM
+        // Go `kitten __watch_conf__` stats the virtual config path and aborts with
+        // "No directories to watch provided"; `kitten run-shell` execs /bin/sh
+        // through bionic. Both options keep kitty on the ld_fast exec router.
+        assertTrue(shim.contains("auto_reload_config=-1"))
+        assertTrue(shim.contains("shell_integration=disabled"))
+        // Must not override explicit user flags.
+        assertTrue(shim.contains("has_reload"))
+        assertTrue(shim.contains("has_si"))
+        // Pass-through for informational invocations.
+        assertTrue(shim.contains("--version"))
+        // `+*` entry points (e.g. `kitty +runpy`) must pass straight through to
+        // the real kitty without option injection.
+        assertTrue(shim.contains("case \"\$1\" in"))
+        assertTrue(shim.contains("+*) exec /usr/bin/kitty \"\$@\""))
+        // Arguments must stay quoted so values with spaces survive the shim.
+        assertTrue(shim.contains("for a in \"\$@\""))
+        assertFalse(shim.contains("for a in \$@"))
+        assertFalse(shim.contains("set -- \$@"))
     }
 
     @Test
@@ -134,6 +159,18 @@ class RiceShimGeneratorTest {
             assertTrue(content.contains("--disable-dev-shm-usage"))
             assertTrue(content.contains("ELECTRON_OZONE_PLATFORM_HINT"))
         }
+    }
+
+    @Test
+    fun testChromiumWrapperEnablesAsyncDnsOnLdFast() {
+        val wrapper = RiceShimGenerator.generateChromiumWrapper("chromium")
+        // Under LD_FAST, glibc's resolver is un-interposable, so Chromium must use
+        // its own AsyncDns client (reads resolv.conf via open(), which the preload
+        // translates). Otherwise pages never load: ERR_NAME_NOT_RESOLVED.
+        assertTrue(wrapper.contains("--enable-features=AsyncDns"))
+        assertTrue(wrapper.contains("ALW_LD_FAST_ACTIVE"))
+        // PRoot relies on ptrace instead; the flag is guarded so it stays untouched.
+        assertTrue(wrapper.contains("chromium|google-chrome"))
     }
 
     @Test

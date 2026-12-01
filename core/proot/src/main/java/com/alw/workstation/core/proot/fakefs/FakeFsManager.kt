@@ -21,7 +21,8 @@ import java.io.FileInputStream
  */
 class FakeFsManager(
     val baseDir: File,
-    private val hostProcChecker: (String) -> Boolean = defaultHostProcChecker
+    private val hostProcChecker: (String) -> Boolean = defaultHostProcChecker,
+    private val dnsServersProvider: () -> List<String> = { emptyList() }
 ) {
     companion object {
         val defaultHostProcChecker: (String) -> Boolean = { path ->
@@ -41,8 +42,9 @@ class FakeFsManager(
 
     constructor(
         dirs: RuntimeDirectories,
-        hostProcChecker: (String) -> Boolean = defaultHostProcChecker
-    ) : this(dirs.fakefsBaseDir, hostProcChecker)
+        hostProcChecker: (String) -> Boolean = defaultHostProcChecker,
+        dnsServersProvider: () -> List<String> = { emptyList() }
+    ) : this(dirs.fakefsBaseDir, hostProcChecker, dnsServersProvider)
 
     val devShmDir: File get() = File(baseDir, "dev/shm")
     val devDriDir: File get() = File(baseDir, "dev/dri")
@@ -141,7 +143,7 @@ class FakeFsManager(
 
         // Materialize network configuration files
         etcResolvConf.parentFile?.mkdirs()
-        etcResolvConf.writeText("nameserver 1.1.1.1\nnameserver 8.8.8.8\n")
+        etcResolvConf.writeText(buildResolvConf())
 
         etcHosts.parentFile?.mkdirs()
         etcHosts.writeText("127.0.0.1 localhost\n::1 localhost\n")
@@ -232,6 +234,25 @@ class FakeFsManager(
         }
         val idleSeconds = uptimeSeconds * 6.0
         return String.format(java.util.Locale.US, "%.2f %.2f\n", uptimeSeconds, idleSeconds)
+    }
+
+    /**
+     * Builds `/etc/resolv.conf` preferring active network DNS servers over public fallbacks.
+     * Deduplicates entries while preserving order.
+     */
+    private fun buildResolvConf(): String {
+        val dynamic = try {
+            dnsServersProvider()
+                .map { it.trim() }
+                .filter { it.isNotEmpty() && !it.startsWith("127.") && it != "::1" }
+        } catch (_: Throwable) {
+            emptyList()
+        }
+        val servers = LinkedHashSet<String>(dynamic.size + 2)
+        servers.addAll(dynamic)
+        servers.add("1.1.1.1")
+        servers.add("8.8.8.8")
+        return servers.joinToString(separator = "\n", postfix = "\n") { "nameserver $it" }
     }
 
     /**

@@ -10,7 +10,8 @@ import java.io.File
 class ProotSessionLauncher(
     private val runner: ProotRunner,
     private val processManager: ProotProcessManager = ProotProcessManager(),
-    private val timeoutMs: Long = 86_400_000L // 24-hour session timeout
+    private val timeoutMs: Long = 86_400_000L, // 24-hour session timeout
+    private val ldFastRunner: LdFastRunner? = null
 ) : SessionProcessLauncher {
 
     override suspend fun launchProcess(
@@ -19,14 +20,23 @@ class ProotSessionLauncher(
         onStdoutLine: (String) -> Unit,
         onStderrLine: (String) -> Unit
     ): Int {
-        val cmd = runner.buildLaunchCommand(profile, sessionRuntimeDir)
+        val useLdFast = profile.executionBackend == StackProfile.ExecutionBackend.LD_FAST && ldFastRunner != null
+        val cmd = if (useLdFast) {
+            ldFastRunner!!.buildLaunchCommand(profile, sessionRuntimeDir)
+        } else {
+            runner.buildLaunchCommand(profile, sessionRuntimeDir)
+        }
         val result = processManager.executeCommand(
             command = cmd,
             timeoutMs = timeoutMs,
             onStdoutLine = onStdoutLine,
             onStderrLine = onStderrLine,
             onProcessSpawned = { pid ->
-                runner.onProcessSpawned(pid, profile)
+                if (useLdFast) {
+                    ldFastRunner!!.onProcessSpawned(pid, profile)
+                } else {
+                    runner.onProcessSpawned(pid, profile)
+                }
             }
         )
         return result.exitCode

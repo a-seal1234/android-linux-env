@@ -21,6 +21,18 @@ class EnvironmentGeneratorTest {
     }
 
     @Test
+    fun testUtf8LocaleForTerminalsAndQt() {
+        // Android sets no LANG/LC_*, so guest glibc defaults to POSIX "C"
+        // (ANSI_X3.4-1968). foot refuses to start and Quickshell warns on every
+        // QML load without a UTF-8 locale; C.UTF-8 is the only one in this rootfs.
+        val env = EnvironmentGenerator.generateEnvironment(
+            turnipProfile(), File("/tmp/runtime-0")
+        )
+        assertEquals("C.UTF-8", env["LANG"])
+        assertEquals("C.UTF-8", env["LC_ALL"])
+    }
+
+    @Test
     fun testTurnipKgslEnvironment() {
         val profile = turnipProfile()
         val runtimeDir = File("/tmp/runtime-0")

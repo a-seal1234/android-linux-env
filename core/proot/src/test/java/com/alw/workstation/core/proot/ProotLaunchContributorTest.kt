@@ -198,4 +198,24 @@ class ProotLaunchContributorTest {
         val hasShmBind = cmd.arguments.any { it.contains(shmHostPath) && it.contains("/dev/shm") }
         assertTrue("Command should contain bind mount for /dev/shm", hasShmBind)
     }
+
+    @Test
+    fun testFuseSymlinkContributor() {
+        val prootContributor = FuseSymlinkContributor(dirs, useHostDbPath = false)
+        val ldFastContributor = FuseSymlinkContributor(dirs, useHostDbPath = true)
+        val profile = StackProfile.defaultArchXiaomiPad8()
+        val rootfsDir = dirs.getRootfsDir("archlinux-default").apply { mkdirs() }
+
+        val binds = prootContributor.extraBindMounts(profile, rootfsDir, dirs)
+        assertEquals(1, binds.size)
+        assertEquals(File(dirs.filesDir, "vfs_db").absolutePath, binds[0].hostPath)
+        assertEquals("/opt/alw/vfs", binds[0].guestPath)
+
+        val prootEnv = prootContributor.extraEnvVars(profile, dirs)
+        assertEquals("/opt/alw/vfs/symlinks.wal", prootEnv["ALW_VFS_DB"])
+        assertEquals("/sdcard:/storage/emulated/0", prootEnv["ALW_VFS_PREFIXES"])
+
+        val ldFastEnv = ldFastContributor.extraEnvVars(profile, dirs)
+        assertEquals(File(dirs.filesDir, "vfs_db/symlinks.wal").absolutePath, ldFastEnv["ALW_VFS_DB"])
+    }
 }

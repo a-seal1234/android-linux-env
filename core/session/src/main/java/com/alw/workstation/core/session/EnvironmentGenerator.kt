@@ -26,6 +26,20 @@ object EnvironmentGenerator {
         // a blocked/ignored SIGSYS degrades to ENOSYS, so disable glibc rseq registration
         env["GLIBC_TUNABLES"] = "glibc.pthread.rseq=0"
 
+        // 1b. UTF-8 locale.
+        //
+        // Android sets no LANG/LC_*, so guest glibc starts in the POSIX "C" locale
+        // (ANSI_X3.4-1968). Real terminals refuse to start without UTF-8: foot exits
+        // with "'C' is not a UTF-8 locale, and failed to find a fallback" and never
+        // shows a prompt, and Qt warns on every QML load.
+        //
+        // C.UTF-8 is the only locale shipped in this rootfs. LOCPATH is added by
+        // LdFastRunner, which resolves it to the *host* rootfs path: glibc's locale
+        // loader uses internal, non-interposable calls, so the guest-visible
+        // /usr/lib/locale does not exist when the loader stats it.
+        env["LANG"] = "C.UTF-8"
+        env["LC_ALL"] = "C.UTF-8"
+
         // 2. Wayland runtime environment & nested compositor backend
         env["XDG_RUNTIME_DIR"] = "/tmp/rt"
         env["WAYLAND_DISPLAY"] = "wayland-0"

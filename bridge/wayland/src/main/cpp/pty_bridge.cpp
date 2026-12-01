@@ -203,9 +203,12 @@ Java_com_alw_workstation_bridge_wayland_PtyBridge_nativeForkSubprocess(
         LOGI("child pid %d executing %s (argc=%zu)", getpid(), cmdStr, argvList.size() - 1);
 
         // Prevent Zygote linker-namespace leakage (LD_LIBRARY_PATH / LD_PRELOAD) across
-        // fork()/exec(): the guest glibc loader must never traverse Android app library paths.
-        unsetenv("LD_LIBRARY_PATH");
-        unsetenv("LD_PRELOAD");
+        // fork()/exec() for PRoot. In ld_fast mode (ALW_LD_FAST_ACTIVE=1), preserve
+        // the explicit guest LD_LIBRARY_PATH and LD_PRELOAD (libvfs_preload.so).
+        if (getenv("ALW_LD_FAST_ACTIVE") == nullptr) {
+            unsetenv("LD_LIBRARY_PATH");
+            unsetenv("LD_PRELOAD");
+        }
 
         for (size_t i = 0; argvList[i] != nullptr; ++i) {
             LOGI("  argv[%zu] = %s", i, argvList[i]);

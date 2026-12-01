@@ -8,6 +8,7 @@ import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -38,7 +39,9 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
@@ -83,20 +86,54 @@ fun FloatingControlPill(
     onCycleRenderScale: (() -> Unit)? = null,
     ctrlLatched: Boolean = false,
     onToggleCtrl: (() -> Unit)? = null,
+    onDrag: ((Offset) -> Unit)? = null,
     modifier: Modifier = Modifier
 ) {
     var isExpanded by remember { mutableStateOf(false) }
+    var isMinimized by remember { mutableStateOf(false) }
     var volume by remember { mutableFloatStateOf(1.0f) }
 
     val isSafeMode = sessionState is SessionState.SafeModeFallback
     val statusColor = if (isSafeMode) Color(0xFFFFB300) else Color(0xFF00E676)
+    val dragModifier = if (onDrag != null) {
+        Modifier.pointerInput(onDrag) {
+            detectDragGestures { change, dragAmount ->
+                change.consume()
+                onDrag(dragAmount)
+            }
+        }
+    } else {
+        Modifier
+    }
 
     Box(modifier = modifier) {
-        if (!isExpanded) {
+        if (isMinimized) {
+            // Ultra-compact draggable status dot so the pill never blocks corner UI
+            Surface(
+                modifier = Modifier
+                    .size(26.dp)
+                    .clip(CircleShape)
+                    .then(dragModifier)
+                    .clickable { isMinimized = false }
+                    .border(1.dp, Color.White.copy(alpha = 0.25f), CircleShape),
+                color = Color.Black.copy(alpha = 0.75f),
+                shadowElevation = 6.dp
+            ) {
+                Box(contentAlignment = Alignment.Center) {
+                    Box(
+                        modifier = Modifier
+                            .size(10.dp)
+                            .clip(CircleShape)
+                            .background(statusColor)
+                    )
+                }
+            }
+        } else if (!isExpanded) {
             // Collapsed Compact Pill
             Surface(
                 modifier = Modifier
                     .clip(RoundedCornerShape(20.dp))
+                    .then(dragModifier)
                     .clickable { isExpanded = true }
                     .border(1.dp, Color.White.copy(alpha = 0.2f), RoundedCornerShape(20.dp)),
                 color = Color.Black.copy(alpha = 0.75f),
@@ -172,9 +209,11 @@ fun FloatingControlPill(
                 elevation = CardDefaults.cardElevation(defaultElevation = 12.dp)
             ) {
                 Column(modifier = Modifier.padding(16.dp)) {
-                    // Header
+                    // Header (draggable)
                     Row(
-                        modifier = Modifier.fillMaxWidth(),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .then(dragModifier),
                         horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically
                     ) {
@@ -194,15 +233,29 @@ fun FloatingControlPill(
                             )
                         }
 
-                        Text(
-                            text = "Collapse",
-                            color = Color(0xFF80D8FF),
-                            fontSize = 12.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            modifier = Modifier
-                                .clickable { isExpanded = false }
-                                .padding(4.dp)
-                        )
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Text(
+                                text = "Hide",
+                                color = Color.LightGray,
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                modifier = Modifier
+                                    .clickable {
+                                        isExpanded = false
+                                        isMinimized = true
+                                    }
+                                    .padding(4.dp)
+                            )
+                            Text(
+                                text = "Collapse",
+                                color = Color(0xFF80D8FF),
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                modifier = Modifier
+                                    .clickable { isExpanded = false }
+                                    .padding(4.dp)
+                            )
+                        }
                     }
 
                     Spacer(modifier = Modifier.height(14.dp))
