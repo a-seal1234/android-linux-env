@@ -813,6 +813,64 @@ int symlink(const char *target, const char *linkpath) {
     return symlinkat(target, AT_FDCWD, linkpath);
 }
 
+int utimensat(int dirfd, const char *pathname, const struct timespec times[2], int flags) {
+    char buf[PATH_MAX];
+    const char *tpath = (pathname && pathname[0] == '/')
+                            ? ((flags & AT_SYMLINK_NOFOLLOW)
+                                   ? translate_path(pathname, buf, sizeof(buf))
+                                   : translate_path_follow(pathname, buf, sizeof(buf)))
+                            : pathname;
+    return (int)raw_syscall6(SYS_utimensat, dirfd, (long)tpath, (long)times, flags, 0, 0);
+}
+
+ssize_t listxattr(const char *path, char *list, size_t size) {
+    char buf[PATH_MAX];
+    const char *tp = (path && path[0] == '/') ? translate_path_follow(path, buf, sizeof(buf)) : path;
+    return (ssize_t)raw_syscall6(SYS_listxattr, (long)tp, (long)list, (long)size, 0, 0, 0);
+}
+
+ssize_t llistxattr(const char *path, char *list, size_t size) {
+    char buf[PATH_MAX];
+    const char *tp = (path && path[0] == '/') ? translate_path(path, buf, sizeof(buf)) : path;
+    return (ssize_t)raw_syscall6(SYS_llistxattr, (long)tp, (long)list, (long)size, 0, 0, 0);
+}
+
+ssize_t getxattr(const char *path, const char *name, void *value, size_t size) {
+    char buf[PATH_MAX];
+    const char *tp = (path && path[0] == '/') ? translate_path_follow(path, buf, sizeof(buf)) : path;
+    return (ssize_t)raw_syscall6(SYS_getxattr, (long)tp, (long)name, (long)value, (long)size, 0, 0);
+}
+
+ssize_t lgetxattr(const char *path, const char *name, void *value, size_t size) {
+    char buf[PATH_MAX];
+    const char *tp = (path && path[0] == '/') ? translate_path(path, buf, sizeof(buf)) : path;
+    return (ssize_t)raw_syscall6(SYS_lgetxattr, (long)tp, (long)name, (long)value, (long)size, 0, 0);
+}
+
+int setxattr(const char *path, const char *name, const void *value, size_t size, int flags) {
+    char buf[PATH_MAX];
+    const char *tp = (path && path[0] == '/') ? translate_path_follow(path, buf, sizeof(buf)) : path;
+    return (int)raw_syscall6(SYS_setxattr, (long)tp, (long)name, (long)value, (long)size, flags, 0);
+}
+
+int lsetxattr(const char *path, const char *name, const void *value, size_t size, int flags) {
+    char buf[PATH_MAX];
+    const char *tp = (path && path[0] == '/') ? translate_path(path, buf, sizeof(buf)) : path;
+    return (int)raw_syscall6(SYS_lsetxattr, (long)tp, (long)name, (long)value, (long)size, flags, 0);
+}
+
+int removexattr(const char *path, const char *name) {
+    char buf[PATH_MAX];
+    const char *tp = (path && path[0] == '/') ? translate_path_follow(path, buf, sizeof(buf)) : path;
+    return (int)raw_syscall6(SYS_removexattr, (long)tp, (long)name, 0, 0, 0, 0);
+}
+
+int lremovexattr(const char *path, const char *name) {
+    char buf[PATH_MAX];
+    const char *tp = (path && path[0] == '/') ? translate_path(path, buf, sizeof(buf)) : path;
+    return (int)raw_syscall6(SYS_lremovexattr, (long)tp, (long)name, 0, 0, 0, 0);
+}
+
 int chown(const char *pathname, uid_t owner, gid_t group) {
     resolve_syms();
     char buf[PATH_MAX];
