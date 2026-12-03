@@ -517,6 +517,13 @@ case "$binaryName" in
         fi
         ;;
 esac
+case "$binaryName" in
+    antigravity)
+        if [ -n "${'$'}ALW_LD_FAST_ACTIVE" ]; then
+            EXTRA_ARGS="${'$'}EXTRA_ARGS --disable-gpu"
+        fi
+        ;;
+esac
 
 # TASK-040: Delegate to alw-app-exec for crash isolation if ALW_ISOLATED is not set
 if [ -z "${'$'}ALW_ISOLATED" ] && [ -x /usr/local/bin/alw-app-exec ]; then
