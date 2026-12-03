@@ -185,6 +185,12 @@ int open(const char *pathname, int flags, ...) {
         mode = (mode_t)va_arg(ap, int);
         va_end(ap);
     }
+    /* Android app UIDs cannot linkat(/proc/self/fd/N) (EPERM); signal EOPNOTSUPP
+     * so callers like Qt6 QFile::copy fall back to named temporary files. */
+    if ((flags & O_TMPFILE) == O_TMPFILE) {
+        errno = EOPNOTSUPP;
+        return -1;
+    }
     if (pathname && pathname[0] == '/' && is_proc_mount_table(pathname)) {
         int fd = serve_proc_mount_table(pathname);
         if (fd >= 0) return fd;
@@ -213,6 +219,10 @@ int open64(const char *pathname, int flags, ...) {
         va_start(ap, flags);
         mode = (mode_t)va_arg(ap, int);
         va_end(ap);
+    }
+    if ((flags & O_TMPFILE) == O_TMPFILE) {
+        errno = EOPNOTSUPP;
+        return -1;
     }
     if (pathname && pathname[0] == '/' && is_proc_mount_table(pathname)) {
         int fd = serve_proc_mount_table(pathname);
@@ -259,6 +269,10 @@ int openat(int dirfd, const char *pathname, int flags, ...) {
         mode = (mode_t)va_arg(ap, int);
         va_end(ap);
     }
+    if ((flags & O_TMPFILE) == O_TMPFILE) {
+        errno = EOPNOTSUPP;
+        return -1;
+    }
     if (pathname && pathname[0] == '/' && is_proc_mount_table(pathname)) {
         int fd = serve_proc_mount_table(pathname);
         if (fd >= 0) return fd;
@@ -289,6 +303,10 @@ int openat64(int dirfd, const char *pathname, int flags, ...) {
         mode = (mode_t)va_arg(ap, int);
         va_end(ap);
     }
+    if ((flags & O_TMPFILE) == O_TMPFILE) {
+        errno = EOPNOTSUPP;
+        return -1;
+    }
     if (pathname && pathname[0] == '/' && is_proc_mount_table(pathname)) {
         int fd = serve_proc_mount_table(pathname);
         if (fd >= 0) return fd;
@@ -312,6 +330,10 @@ int openat64(int dirfd, const char *pathname, int flags, ...) {
 }
 
 int openat2(int dirfd, const char *pathname, const struct open_how *how, size_t size) {
+    if (how && (how->flags & O_TMPFILE) == O_TMPFILE) {
+        errno = EOPNOTSUPP;
+        return -1;
+    }
     if (pathname && pathname[0] == '/' && is_proc_mount_table(pathname)) {
         int fd = serve_proc_mount_table(pathname);
         if (fd >= 0) return fd;
@@ -811,6 +833,23 @@ int symlinkat(const char *target, int newdirfd, const char *linkpath) {
 
 int symlink(const char *target, const char *linkpath) {
     return symlinkat(target, AT_FDCWD, linkpath);
+}
+
+int linkat(int olddirfd, const char *oldpath, int newdirfd, const char *newpath, int flags) {
+    char obuf[PATH_MAX], nbuf[PATH_MAX];
+    const char *told = (oldpath && oldpath[0] == '/')
+                           ? ((flags & AT_SYMLINK_FOLLOW)
+                                  ? translate_path_follow(oldpath, obuf, sizeof(obuf))
+                                  : translate_path(oldpath, obuf, sizeof(obuf)))
+                           : oldpath;
+    const char *tnew = (newpath && newpath[0] == '/')
+                           ? translate_path(newpath, nbuf, sizeof(nbuf))
+                           : newpath;
+    return (int)raw_syscall6(SYS_linkat, olddirfd, (long)told, newdirfd, (long)tnew, flags, 0);
+}
+
+int link(const char *oldpath, const char *newpath) {
+    return linkat(AT_FDCWD, oldpath, AT_FDCWD, newpath, 0);
 }
 
 int utimensat(int dirfd, const char *pathname, const struct timespec times[2], int flags) {
