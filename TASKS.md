@@ -269,3 +269,17 @@ Registered 2026-11-30; CommandCode / local Linux; branch `main`; planning-only (
      - `ldd /usr/bin/krita | grep "not found"` is empty.
      - `krita --version` exits `0`.
      - Krita timed startup log shows zero `SIGSEGV`, `SIGSYS`, fatal EGL errors, or missing icon/plugin abort messages.
+
+5. **Task `TASK-046`: Live Wayland Session Verification — Electron (`Antigravity 2.0`, `VS Code`), `Zed`, `OpenCode`, App Menu (`SUPER+D`), Control Center & Audio**
+   - **Status:** TODO | **Priority:** P1 | **Device:** Xiaomi Pad 8 (`d370854b`) — `LD_FAST` (Live App Session) | **Depends On:** `TASK-042`, `TASK-043`
+   - **Pre-verified in `run_ldfast.sh` (2026-12-03):**
+     - `drmGetDevices2` exported in `/usr/lib/libvfs_preload.so`; `antigravity-2` no longer reports `drmGetDevices2() has not found any devices`.
+     - `opencode v2.4.3` runs cleanly via PRoot fallback (`vfs_exec_syscall.c`).
+     - `BAT0/capacity`, `BAT0/status`, and `alw_backlight/brightness` readable in `LD_FAST`; `/run/user/1000` and `/tmp/rt` both map to `g_runtime_dir`.
+     - `SUPER+D` bound to `/usr/local/bin/alw-app-menu` (`wofi --show drun`), `.desktop` entries deployed for `Antigravity 2.0`, `VS Code (Code-OSS)`, `Zed`, `OpenCode`, `Firefox`, `Chromium`, `Krita`, `Dolphin`, terminals.
+   - **Acceptance Criteria (in live Hyprland session launched from Android app):**
+     - Press `SUPER+D` (or run `alw-app-menu`): `wofi` displays all GUI apps including `Antigravity 2.0`, `VS Code (Code-OSS)`, `Zed`, `OpenCode`, `Firefox`, `Krita`, `Dolphin`.
+     - Launch **Antigravity 2.0**, **VS Code (`code-oss`)**, and **Zed**: windows render on Wayland without crash.
+     - Verify **Firefox** opens a live webpage (with Wi-Fi connected) with zero `-contentproc` crash.
+     - Verify **Control Center** (`brightnessctl`, `wpctl`, `pamixer`, `nmcli`) and **Audio** (`paplay`/`pactl info` via `PULSE_SERVER`) work end-to-end.
+     - Verify `/sdcard/Download` access and `libalw_vfs.so` virtual symlink inside the app-launched session (`MANAGE_EXTERNAL_STORAGE` granted).
