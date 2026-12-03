@@ -543,6 +543,14 @@ int drmGetDeviceFromDevId(unsigned long dev_id, unsigned int flags, void **devic
     return *device ? 0 : -1;
 }
 
+int drmGetDevices2(unsigned int flags, void **devices, int max_devices) {
+    (void)flags;
+    if (!devices) return 1;
+    if (max_devices <= 0) return 0;
+    devices[0] = alw_make_virtual_device();
+    return devices[0] ? 1 : 0;
+}
+
 int drmIsMaster(int fd) {
     (void)fd;
     return 0;

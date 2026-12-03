@@ -80,6 +80,7 @@ export ALW_LD_FAST_EXE="${TARGET_BIN}"
 export GLIBC_TUNABLES="glibc.pthread.rseq=0"
 export XDG_RUNTIME_DIR="/tmp/rt"
 export WAYLAND_DISPLAY="${WAYLAND_DISPLAY:-wayland-0}"
+export PULSE_SERVER="${PULSE_SERVER:-unix:/tmp/rt/pulse/native}"
 export MOZ_DISABLE_CONTENT_SANDBOX=1
 export MOZ_DISABLE_RDD_SANDBOX=1
 export MOZ_DISABLE_GMP_SANDBOX=1

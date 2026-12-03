@@ -511,7 +511,7 @@ fi
 # DOES translate, so DNS works again. PRoot needs no such flag: ptrace traps the
 # resolver's syscalls directly. Electron/`code` share the same stack.
 case "$binaryName" in
-    chromium|google-chrome|google-chrome-stable|brave|brave-browser)
+    chromium|google-chrome|google-chrome-stable|brave|brave-browser|code|code-oss|antigravity|electron)
         if [ -n "${'$'}ALW_LD_FAST_ACTIVE" ]; then
             EXTRA_ARGS="${'$'}EXTRA_ARGS --enable-features=AsyncDns --dns-over-https-mode=off"
         fi
