@@ -513,14 +513,7 @@ fi
 case "$binaryName" in
     chromium|google-chrome|google-chrome-stable|brave|brave-browser|code|code-oss|antigravity|electron)
         if [ -n "${'$'}ALW_LD_FAST_ACTIVE" ]; then
-            EXTRA_ARGS="${'$'}EXTRA_ARGS --enable-features=AsyncDns --dns-over-https-mode=off"
-        fi
-        ;;
-esac
-case "$binaryName" in
-    antigravity)
-        if [ -n "${'$'}ALW_LD_FAST_ACTIVE" ]; then
-            EXTRA_ARGS="${'$'}EXTRA_ARGS --disable-gpu"
+            EXTRA_ARGS="${'$'}EXTRA_ARGS --disable-gpu-sandbox --enable-features=AsyncDns --dns-over-https-mode=off"
         fi
         ;;
 esac
