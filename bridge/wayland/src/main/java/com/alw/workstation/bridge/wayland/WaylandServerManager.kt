@@ -116,6 +116,8 @@ class WaylandServerManager {
     private external fun nativeSendKeyEvent(scanCode: Int, isDown: Boolean, metaState: Int)
     private external fun nativeSendTouchEvent(action: Int, touchId: Int, x: Float, y: Float)
     private external fun nativeClearKeyboardModifiers()
+    private external fun nativeSetHostClipboard(mime: String, data: ByteArray)
+    private external fun nativePollGuestClipboard(): ByteArray?
     private external fun nativeStopServer()
 
     // Host JVM Mock State (active when isNativeLoaded is false)
@@ -397,6 +399,20 @@ class WaylandServerManager {
         if (isNativeLoaded) {
             nativeClearKeyboardModifiers()
         }
+    }
+
+    /** TASK-031: Push host Android clipboard text to Wayland `wl_data_device` clients. */
+    fun setHostClipboardText(text: String) {
+        if (isNativeLoaded && text.isNotEmpty()) {
+            nativeSetHostClipboard("text/plain;charset=utf-8", text.toByteArray(Charsets.UTF_8))
+        }
+    }
+
+    /** TASK-031: Poll guest Wayland `wl_data_source` selection text for Android `ClipboardManager`. */
+    fun pollGuestClipboardText(): String? {
+        if (!isNativeLoaded) return null
+        val bytes = nativePollGuestClipboard() ?: return null
+        return bytes.toString(Charsets.UTF_8)
     }
 
     fun stopServer() {

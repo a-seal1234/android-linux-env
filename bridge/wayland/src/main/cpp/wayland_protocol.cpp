@@ -746,26 +746,184 @@ void WaylandSurfaceServer::dispatchMessage(WaylandClient& client, uint32_t objId
         return;
     }
 
-    // 14. wl_data_device_manager requests
+    // 14. wl_data_device_manager / wl_data_source / wl_data_device / wl_data_offer (TASK-031)
     if (client.dataDeviceManagerId > 0 && objId == client.dataDeviceManagerId) {
         if (opcode == 0) {
-            client.dataSources.insert(reader.readUint32());
+            // create_data_source(id)
+            uint32_t newId = reader.readUint32();
+            client.dataSources.insert(newId);
+            client.dataSourceMimes[newId].clear();
         } else if (opcode == 1) {
-            client.dataDevices.insert(reader.readUint32());
+            // get_data_device(id, seat)
+            uint32_t newId = reader.readUint32();
+            (void)reader.readUint32(); // seat
+            client.dataDevices.insert(newId);
+            std::string curMime;
+            std::vector<uint8_t> curBytes;
+            {
+                std::lock_guard<std::mutex> cbLock(m_clipboardMutex);
+                curMime = m_clipboardMime;
+                curBytes = m_clipboardBytes;
+            }
+            if (!curMime.empty() && !curBytes.empty()) {
+                uint32_t offerId = 0xFF000000u | (m_nextOfferId++ & 0x00FFFFFFu);
+                client.dataOffers.insert(offerId);
+                WaylandMessageWriter offerEv(newId, 0); // wl_data_device.data_offer
+                offerEv.putUint32(offerId);
+                sendPacket(client.fd, offerEv);
+
+                const bool isText = curMime.rfind("text/", 0) == 0 || curMime == "UTF8_STRING";
+                if (isText) {
+                    const char* mimes[] = {"text/plain;charset=utf-8", "UTF8_STRING", "text/plain"};
+                    for (const char* m : mimes) {
+                        WaylandMessageWriter mEv(offerId, 0); // wl_data_offer.offer
+                        mEv.putString(m);
+                        sendPacket(client.fd, mEv);
+                    }
+                } else {
+                    WaylandMessageWriter mEv(offerId, 0);
+                    mEv.putString(curMime);
+                    sendPacket(client.fd, mEv);
+                }
+
+                WaylandMessageWriter selEv(newId, 5); // wl_data_device.selection
+                selEv.putUint32(offerId);
+                sendPacket(client.fd, selEv);
+            }
         }
         return;
     }
 
     if (client.dataSources.count(objId) > 0) {
-        if (opcode == 1) {
+        if (opcode == 0) {
+            // wl_data_source.offer(mime_type)
+            std::string mime = reader.readString();
+            if (!mime.empty()) {
+                client.dataSourceMimes[objId].push_back(mime);
+            }
+        } else if (opcode == 1) {
+            // wl_data_source.destroy
             client.dataSources.erase(objId);
+            client.dataSourceMimes.erase(objId);
+            if (m_activeDataSourceClientFd == client.fd && m_activeDataSourceId == objId) {
+                m_activeDataSourceClientFd = -1;
+                m_activeDataSourceId = 0;
+            }
         }
         return;
     }
 
     if (client.dataDevices.count(objId) > 0) {
-        if (opcode == 2) {
+        if (opcode == 1) {
+            // wl_data_device.set_selection(source, serial)
+            uint32_t sourceId = reader.readUint32();
+            (void)reader.readUint32(); // serial
+            if (m_activeDataSourceId != 0 &&
+                (m_activeDataSourceClientFd != client.fd || m_activeDataSourceId != sourceId)) {
+                if (m_activeDataSourceClientFd >= 0) {
+                    WaylandMessageWriter cancelEv(m_activeDataSourceId, 2); // wl_data_source.cancelled
+                    sendPacket(m_activeDataSourceClientFd, cancelEv);
+                }
+            }
+            if (sourceId == 0) {
+                m_activeDataSourceClientFd = -1;
+                m_activeDataSourceId = 0;
+                std::lock_guard<std::mutex> cbLock(m_clipboardMutex);
+                m_clipboardMime.clear();
+                m_clipboardBytes.clear();
+                return;
+            }
+            m_activeDataSourceClientFd = client.fd;
+            m_activeDataSourceId = sourceId;
+
+            const auto& mimes = client.dataSourceMimes[sourceId];
+            const char* preferred[] = {
+                "text/plain;charset=utf-8", "UTF8_STRING", "text/plain", "image/png", "image/jpeg"
+            };
+            std::string chosenMime;
+            for (const char* pref : preferred) {
+                for (const auto& m : mimes) {
+                    if (m == pref) { chosenMime = m; break; }
+                }
+                if (!chosenMime.empty()) break;
+            }
+            if (chosenMime.empty()) return;
+
+            int pipeFds[2] = {-1, -1};
+            if (pipe2(pipeFds, O_CLOEXEC) != 0) return;
+
+            WaylandMessageWriter sendEv(sourceId, 1); // wl_data_source.send(mime, fd)
+            sendEv.putString(chosenMime);
+            sendPacketWithFd(client.fd, sendEv, pipeFds[1]);
+            close(pipeFds[1]);
+
+            int readFd = pipeFds[0];
+            int originFd = client.fd;
+            const size_t maxBytes = (chosenMime.rfind("image/", 0) == 0) ? (16u * 1024u * 1024u) : (1024u * 1024u);
+            std::thread([this, readFd, chosenMime, maxBytes, originFd]() {
+                std::vector<uint8_t> data;
+                uint8_t buf[8192];
+                struct pollfd pfd{readFd, POLLIN, 0};
+                while (data.size() < maxBytes) {
+                    int pr = poll(&pfd, 1, 2000);
+                    if (pr <= 0) break;
+                    ssize_t n = read(readFd, buf, std::min(sizeof(buf), maxBytes - data.size()));
+                    if (n > 0) {
+                        data.insert(data.end(), buf, buf + n);
+                    } else {
+                        break;
+                    }
+                }
+                close(readFd);
+                if (!data.empty()) {
+                    {
+                        std::lock_guard<std::mutex> cbLock(m_clipboardMutex);
+                        m_clipboardMime = chosenMime;
+                        m_clipboardBytes = std::move(data);
+                        m_clipboardDirtyForHost = true;
+                    }
+                    std::lock_guard<std::recursive_mutex> srvLock(m_mutex);
+                    broadcastClipboardOfferLocked(originFd);
+                }
+            }).detach();
+        } else if (opcode == 2) {
+            // wl_data_device.release
             client.dataDevices.erase(objId);
+        }
+        return;
+    }
+
+    if (client.dataOffers.count(objId) > 0) {
+        if (opcode == 1) {
+            // wl_data_offer.receive(mime_type, fd)
+            (void)reader.readString();
+            int fd = client.pendingFd;
+            client.pendingFd = -1;
+            if (fd >= 0) {
+                std::vector<uint8_t> copyBytes;
+                {
+                    std::lock_guard<std::mutex> cbLock(m_clipboardMutex);
+                    copyBytes = m_clipboardBytes;
+                }
+                std::thread([fd, bytes = std::move(copyBytes)]() {
+                    size_t off = 0;
+                    while (off < bytes.size()) {
+                        ssize_t n = send(fd, bytes.data() + off, bytes.size() - off, MSG_NOSIGNAL);
+                        if (n <= 0) {
+                            // Fallback for pipes (send() returns ENOTSOCK on pipe fds)
+                            if (n < 0 && errno == ENOTSOCK) {
+                                n = write(fd, bytes.data() + off, bytes.size() - off);
+                            }
+                            if (n <= 0) break;
+                        }
+                        off += static_cast<size_t>(n);
+                    }
+                    close(fd);
+                }).detach();
+            }
+        } else if (opcode == 2) {
+            // wl_data_offer.destroy
+            client.dataOffers.erase(objId);
         }
         return;
     }
@@ -948,5 +1106,70 @@ void WaylandSurfaceServer::dispatchMessage(WaylandClient& client, uint32_t objId
         }
         return;
     }
+}
+
+void WaylandSurfaceServer::broadcastClipboardOfferLocked(int excludeClientFd) {
+    std::string curMime;
+    std::vector<uint8_t> curBytes;
+    {
+        std::lock_guard<std::mutex> cbLock(m_clipboardMutex);
+        curMime = m_clipboardMime;
+        curBytes = m_clipboardBytes;
+    }
+    if (curMime.empty() || curBytes.empty()) return;
+
+    const bool isText = curMime.rfind("text/", 0) == 0 || curMime == "UTF8_STRING";
+    for (auto& kv : m_clients) {
+        WaylandClient& c = kv.second;
+        if (c.fd < 0 || c.fd == excludeClientFd) continue;
+        for (uint32_t devId : c.dataDevices) {
+            uint32_t offerId = 0xFF000000u | (m_nextOfferId++ & 0x00FFFFFFu);
+            c.dataOffers.insert(offerId);
+
+            WaylandMessageWriter offerEv(devId, 0); // wl_data_device.data_offer
+            offerEv.putUint32(offerId);
+            sendPacket(c.fd, offerEv);
+
+            if (isText) {
+                const char* mimes[] = {"text/plain;charset=utf-8", "UTF8_STRING", "text/plain"};
+                for (const char* m : mimes) {
+                    WaylandMessageWriter mEv(offerId, 0); // wl_data_offer.offer
+                    mEv.putString(m);
+                    sendPacket(c.fd, mEv);
+                }
+            } else {
+                WaylandMessageWriter mEv(offerId, 0);
+                mEv.putString(curMime);
+                sendPacket(c.fd, mEv);
+            }
+
+            WaylandMessageWriter selEv(devId, 5); // wl_data_device.selection
+            selEv.putUint32(offerId);
+            sendPacket(c.fd, selEv);
+        }
+    }
+}
+
+void WaylandSurfaceServer::setHostClipboard(const std::string& mime, const std::vector<uint8_t>& data) {
+    {
+        std::lock_guard<std::mutex> cbLock(m_clipboardMutex);
+        if (mime == m_clipboardMime && data == m_clipboardBytes) {
+            return;
+        }
+        m_clipboardMime = mime;
+        m_clipboardBytes = data;
+        m_clipboardDirtyForHost = false;
+    }
+    std::lock_guard<std::recursive_mutex> srvLock(m_mutex);
+    broadcastClipboardOfferLocked(-1);
+}
+
+bool WaylandSurfaceServer::pollGuestClipboard(std::string& outMime, std::vector<uint8_t>& outData) {
+    std::lock_guard<std::mutex> cbLock(m_clipboardMutex);
+    if (!m_clipboardDirtyForHost) return false;
+    m_clipboardDirtyForHost = false;
+    outMime = m_clipboardMime;
+    outData = m_clipboardBytes;
+    return true;
 }
 

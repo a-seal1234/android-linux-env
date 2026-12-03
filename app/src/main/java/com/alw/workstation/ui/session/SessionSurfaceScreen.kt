@@ -71,6 +71,38 @@ fun SessionSurfaceScreen(
     val hudPrefs = remember(context) {
         context.getSharedPreferences("alw_hud_prefs", android.content.Context.MODE_PRIVATE)
     }
+
+    // TASK-031: Bi-directional Android ClipboardManager <-> Wayland wl_data_device sync
+    val lastSyncedClipboard = remember { arrayOf<String?>(null) }
+    DisposableEffect(context, serverManager) {
+        val cm = context.getSystemService(android.content.Context.CLIPBOARD_SERVICE) as? android.content.ClipboardManager
+        val pushAndroidToWayland = {
+            val text = cm?.primaryClip?.takeIf { it.itemCount > 0 }?.getItemAt(0)?.coerceToText(context)?.toString()
+            if (!text.isNullOrEmpty() && text != lastSyncedClipboard[0]) {
+                lastSyncedClipboard[0] = text
+                serverManager.setHostClipboardText(text)
+            }
+        }
+        val listener = android.content.ClipboardManager.OnPrimaryClipChangedListener {
+            pushAndroidToWayland()
+        }
+        pushAndroidToWayland()
+        cm?.addPrimaryClipChangedListener(listener)
+        onDispose {
+            cm?.removePrimaryClipChangedListener(listener)
+        }
+    }
+    androidx.compose.runtime.LaunchedEffect(context, serverManager) {
+        val cm = context.getSystemService(android.content.Context.CLIPBOARD_SERVICE) as? android.content.ClipboardManager
+        while (true) {
+            val guestText = serverManager.pollGuestClipboardText()
+            if (!guestText.isNullOrEmpty() && guestText != lastSyncedClipboard[0]) {
+                lastSyncedClipboard[0] = guestText
+                cm?.setPrimaryClip(android.content.ClipData.newPlainText("ALW", guestText))
+            }
+            kotlinx.coroutines.delay(400)
+        }
+    }
     var containerSize by remember { mutableStateOf(IntSize.Zero) }
     var pillSize by remember { mutableStateOf(IntSize.Zero) }
     var pillOffsetX by remember { mutableFloatStateOf(hudPrefs.getFloat("pill_offset_x", 0f)) }

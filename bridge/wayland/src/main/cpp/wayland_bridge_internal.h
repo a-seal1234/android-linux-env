@@ -398,6 +398,8 @@ struct WaylandClient {
     std::unordered_set<uint32_t> confinedPointers;
     std::unordered_set<uint32_t> dataSources;
     std::unordered_set<uint32_t> dataDevices;
+    std::unordered_map<uint32_t, std::vector<std::string>> dataSourceMimes;
+    std::unordered_set<uint32_t> dataOffers;
 
     void cleanup() {
         activeSurfaceId = 0;
@@ -435,6 +437,8 @@ struct WaylandClient {
         confinedPointers.clear();
         dataSources.clear();
         dataDevices.clear();
+        dataSourceMimes.clear();
+        dataOffers.clear();
         if (pendingFd >= 0) {
             close(pendingFd);
             pendingFd = -1;
@@ -604,6 +608,11 @@ public:
     void clearKeyboardModifiers();
 
     void sendTouchEvent(int action, int touchId, float x, float y);
+
+    // TASK-031: Bi-directional clipboard (wl_data_device <-> Android ClipboardManager)
+    void setHostClipboard(const std::string& mime, const std::vector<uint8_t>& data);
+    bool pollGuestClipboard(std::string& outMime, std::vector<uint8_t>& outData);
+    void broadcastClipboardOfferLocked(int excludeClientFd = -1);
 
     // Invoked from the Android main thread Choreographer (valid JNIEnv) via JNI.
     // The NDK AChoreographer callback cannot be used here: it dispatches into the
@@ -838,4 +847,12 @@ private:
     uint32_t m_physicalModifiersDown{0};
     uint32_t m_depressedModifiers{0};
     uint32_t m_lockedModifiers{0};
+
+    std::mutex m_clipboardMutex;
+    std::string m_clipboardMime;
+    std::vector<uint8_t> m_clipboardBytes;
+    bool m_clipboardDirtyForHost{false};
+    uint32_t m_nextOfferId{0xFF000000u};
+    int m_activeDataSourceClientFd{-1};
+    uint32_t m_activeDataSourceId{0};
 };

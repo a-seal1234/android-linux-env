@@ -403,3 +403,44 @@ Java_com_alw_workstation_bridge_wayland_WaylandServerManager_nativeStopServer(
 ) {
     getServer()->stop();
 }
+
+extern "C" JNIEXPORT void JNICALL
+Java_com_alw_workstation_bridge_wayland_WaylandServerManager_nativeSetHostClipboard(
+    JNIEnv* env,
+    jobject thiz,
+    jstring mime,
+    jbyteArray data
+) {
+    if (!mime || !data) return;
+    const char* mimeChars = env->GetStringUTFChars(mime, nullptr);
+    std::string mimeStr = mimeChars ? mimeChars : "";
+    if (mimeChars) env->ReleaseStringUTFChars(mime, mimeChars);
+
+    jsize len = env->GetArrayLength(data);
+    std::vector<uint8_t> bytes(static_cast<size_t>(std::max(0, len)));
+    if (len > 0) {
+        env->GetByteArrayRegion(data, 0, len, reinterpret_cast<jbyte*>(bytes.data()));
+    }
+    getServer()->setHostClipboard(mimeStr, bytes);
+}
+
+extern "C" JNIEXPORT jbyteArray JNICALL
+Java_com_alw_workstation_bridge_wayland_WaylandServerManager_nativePollGuestClipboard(
+    JNIEnv* env,
+    jobject thiz
+) {
+    std::string mime;
+    std::vector<uint8_t> bytes;
+    if (!getServer()->pollGuestClipboard(mime, bytes)) {
+        return nullptr;
+    }
+    if (mime.rfind("text/", 0) != 0 && mime != "UTF8_STRING") {
+        return nullptr;
+    }
+    jbyteArray arr = env->NewByteArray(static_cast<jsize>(bytes.size()));
+    if (arr && !bytes.empty()) {
+        env->SetByteArrayRegion(arr, 0, static_cast<jsize>(bytes.size()),
+                                reinterpret_cast<const jbyte*>(bytes.data()));
+    }
+    return arr;
+}
