@@ -1,0 +1,947 @@
+bind
+	flags: 
+	modmask: 64
+	submap: 
+	key: Left
+	keycode: 0
+	catchall: false
+	description: 
+	dispatcher: HL.Dispatcher(move)
+	arg: 7
+
+bind
+	flags: 
+	modmask: 64
+	submap: 
+	key: Right
+	keycode: 0
+	catchall: false
+	description: 
+	dispatcher: HL.Dispatcher(move)
+	arg: 10
+
+bind
+	flags: 
+	modmask: 64
+	submap: 
+	key: Escape
+	keycode: 0
+	catchall: false
+	description: 
+	dispatcher: HL.Dispatcher(exec_cmd)
+	arg: 13
+
+bind
+	flags: 
+	modmask: 64
+	submap: 
+	key: Q
+	keycode: 0
+	catchall: false
+	description: 
+	dispatcher: HL.Dispatcher(close)
+	arg: 16
+
+bind
+	flags: 
+	modmask: 72
+	submap: 
+	key: Space
+	keycode: 0
+	catchall: false
+	description: 
+	dispatcher: HL.Dispatcher(float)
+	arg: 19
+
+bind
+	flags: 
+	modmask: 64
+	submap: 
+	key: D
+	keycode: 0
+	catchall: false
+	description: 
+	dispatcher: HL.Dispatcher(fullscreen)
+	arg: 22
+
+bind
+	flags: 
+	modmask: 64
+	submap: 
+	key: F
+	keycode: 0
+	catchall: false
+	description: 
+	dispatcher: HL.Dispatcher(fullscreen)
+	arg: 25
+
+bind
+	flags: 
+	modmask: 64
+	submap: 
+	key: J
+	keycode: 0
+	catchall: false
+	description: 
+	dispatcher: HL.Dispatcher(layout)
+	arg: 28
+
+bind
+	flags: 
+	modmask: 64
+	submap: 
+	key: Left
+	keycode: 0
+	catchall: false
+	description: 
+	dispatcher: HL.Dispatcher(focus)
+	arg: 31
+
+bind
+	flags: 
+	modmask: 64
+	submap: 
+	key: Right
+	keycode: 0
+	catchall: false
+	description: 
+	dispatcher: HL.Dispatcher(focus)
+	arg: 34
+
+bind
+	flags: 
+	modmask: 64
+	submap: 
+	key: Up
+	keycode: 0
+	catchall: false
+	description: 
+	dispatcher: HL.Dispatcher(focus)
+	arg: 37
+
+bind
+	flags: 
+	modmask: 64
+	submap: 
+	key: Down
+	keycode: 0
+	catchall: false
+	description: 
+	dispatcher: HL.Dispatcher(focus)
+	arg: 40
+
+bind
+	flags: 
+	modmask: 8
+	submap: 
+	key: Tab
+	keycode: 0
+	catchall: false
+	description: 
+	dispatcher: HL.Dispatcher(cycle_next)
+	arg: 43
+
+bind
+	flags: 
+	modmask: 64
+	submap: 
+	key: Tab
+	keycode: 0
+	catchall: false
+	description: Overview
+	dispatcher: HL.Dispatcher(global)
+	arg: 46
+
+bind
+	flags: 
+	modmask: 65
+	submap: 
+	key: Up
+	keycode: 0
+	catchall: false
+	description: 
+	dispatcher: HL.Dispatcher(move)
+	arg: 49
+
+bind
+	flags: 
+	modmask: 65
+	submap: 
+	key: Right
+	keycode: 0
+	catchall: false
+	description: 
+	dispatcher: HL.Dispatcher(move)
+	arg: 52
+
+bind
+	flags: 
+	modmask: 65
+	submap: 
+	key: Left
+	keycode: 0
+	catchall: false
+	description: 
+	dispatcher: HL.Dispatcher(move)
+	arg: 55
+
+bind
+	flags: 
+	modmask: 65
+	submap: 
+	key: Down
+	keycode: 0
+	catchall: false
+	description: 
+	dispatcher: HL.Dispatcher(move)
+	arg: 58
+
+bind
+	flags: 
+	modmask: 65
+	submap: 
+	key: 1
+	keycode: 0
+	catchall: false
+	description: 
+	dispatcher: HL.Dispatcher(move)
+	arg: 61
+
+bind
+	flags: 
+	modmask: 65
+	submap: 
+	key: 2
+	keycode: 0
+	catchall: false
+	description: 
+	dispatcher: HL.Dispatcher(move)
+	arg: 64
+
+bind
+	flags: 
+	modmask: 65
+	submap: 
+	key: 3
+	keycode: 0
+	catchall: false
+	description: 
+	dispatcher: HL.Dispatcher(move)
+	arg: 67
+
+bind
+	flags: 
+	modmask: 65
+	submap: 
+	key: mouse_up
+	keycode: 0
+	catchall: false
+	description: 
+	dispatcher: HL.Dispatcher(move)
+	arg: 70
+
+bind
+	flags: 
+	modmask: 65
+	submap: 
+	key: mouse_down
+	keycode: 0
+	catchall: false
+	description: 
+	dispatcher: HL.Dispatcher(move)
+	arg: 73
+
+bind
+	flags: 
+	modmask: 69
+	submap: 
+	key: Right
+	keycode: 0
+	catchall: false
+	description: 
+	dispatcher: HL.Dispatcher(move)
+	arg: 76
+
+bind
+	flags: 
+	modmask: 69
+	submap: 
+	key: Left
+	keycode: 0
+	catchall: false
+	description: 
+	dispatcher: HL.Dispatcher(move)
+	arg: 79
+
+bind
+	flags: 
+	modmask: 69
+	submap: 
+	key: mouse_up
+	keycode: 0
+	catchall: false
+	description: 
+	dispatcher: HL.Dispatcher(move)
+	arg: 82
+
+bind
+	flags: 
+	modmask: 69
+	submap: 
+	key: mouse_down
+	keycode: 0
+	catchall: false
+	description: 
+	dispatcher: HL.Dispatcher(move)
+	arg: 85
+
+bind
+	flags: 
+	modmask: 69
+	submap: 
+	key: 1
+	keycode: 0
+	catchall: false
+	description: 
+	dispatcher: HL.Dispatcher(move)
+	arg: 88
+
+bind
+	flags: 
+	modmask: 69
+	submap: 
+	key: 2
+	keycode: 0
+	catchall: false
+	description: 
+	dispatcher: HL.Dispatcher(move)
+	arg: 91
+
+bind
+	flags: 
+	modmask: 69
+	submap: 
+	key: 3
+	keycode: 0
+	catchall: false
+	description: 
+	dispatcher: HL.Dispatcher(move)
+	arg: 94
+
+bind
+	flags: 
+	modmask: 64
+	submap: 
+	key: mouse:272
+	keycode: 0
+	catchall: false
+	description: 
+	dispatcher: HL.Dispatcher(drag)
+	arg: 97
+
+bind
+	flags: 
+	modmask: 64
+	submap: 
+	key: mouse:273
+	keycode: 0
+	catchall: false
+	description: 
+	dispatcher: HL.Dispatcher(resize)
+	arg: 100
+
+bind
+	flags: repeat
+	modmask: 64
+	submap: 
+	key: Minus
+	keycode: 0
+	catchall: false
+	description: 
+	dispatcher: function: 0x55780a4970
+	arg: 101
+
+bind
+	flags: repeat
+	modmask: 64
+	submap: 
+	key: Plus
+	keycode: 0
+	catchall: false
+	description: 
+	dispatcher: function: 0x55780c4150
+	arg: 102
+
+bind
+	flags: repeat
+	modmask: 64
+	submap: 
+	key: SUPER + code:82
+	keycode: 82
+	catchall: false
+	description: 
+	dispatcher: function: 0x5577cfaf10
+	arg: 103
+
+bind
+	flags: repeat
+	modmask: 64
+	submap: 
+	key: SUPER + code:86
+	keycode: 86
+	catchall: false
+	description: 
+	dispatcher: function: 0x5577dee940
+	arg: 104
+
+bind
+	flags: 
+	modmask: 64
+	submap: 
+	key: Return
+	keycode: 0
+	catchall: false
+	description: 
+	dispatcher: HL.Dispatcher(exec_cmd)
+	arg: 107
+
+bind
+	flags: 
+	modmask: 64
+	submap: 
+	key: E
+	keycode: 0
+	catchall: false
+	description: 
+	dispatcher: HL.Dispatcher(exec_cmd)
+	arg: 110
+
+bind
+	flags: 
+	modmask: 64
+	submap: 
+	key: T
+	keycode: 0
+	catchall: false
+	description: 
+	dispatcher: HL.Dispatcher(exec_cmd)
+	arg: 113
+
+bind
+	flags: 
+	modmask: 64
+	submap: 
+	key: C
+	keycode: 0
+	catchall: false
+	description: 
+	dispatcher: HL.Dispatcher(exec_cmd)
+	arg: 116
+
+bind
+	flags: 
+	modmask: 0
+	submap: 
+	key: XF86Calculator
+	keycode: 0
+	catchall: false
+	description: 
+	dispatcher: HL.Dispatcher(exec_cmd)
+	arg: 119
+
+bind
+	flags: 
+	modmask: 64
+	submap: 
+	key: W
+	keycode: 0
+	catchall: false
+	description: 
+	dispatcher: HL.Dispatcher(exec_cmd)
+	arg: 122
+
+bind
+	flags: 
+	modmask: 5
+	submap: 
+	key: Escape
+	keycode: 0
+	catchall: false
+	description: 
+	dispatcher: HL.Dispatcher(exec_cmd)
+	arg: 125
+
+bind
+	flags: 
+	modmask: 64
+	submap: 
+	key: Z
+	keycode: 0
+	catchall: false
+	description: Settings
+	dispatcher: HL.Dispatcher(global)
+	arg: 128
+
+bind
+	flags: 
+	modmask: 64
+	submap: 
+	key: X
+	keycode: 0
+	catchall: false
+	description: Control Center
+	dispatcher: HL.Dispatcher(global)
+	arg: 131
+
+bind
+	flags: 
+	modmask: 64
+	submap: 
+	key: Space
+	keycode: 0
+	catchall: false
+	description: Launcher
+	dispatcher: HL.Dispatcher(global)
+	arg: 134
+
+bind
+	flags: 
+	modmask: 64
+	submap: 
+	key: period
+	keycode: 0
+	catchall: false
+	description: Emoji Picker
+	dispatcher: HL.Dispatcher(global)
+	arg: 137
+
+bind
+	flags: 
+	modmask: 64
+	submap: 
+	key: L
+	keycode: 0
+	catchall: false
+	description: Lock
+	dispatcher: HL.Dispatcher(global)
+	arg: 140
+
+bind
+	flags: 
+	modmask: 72
+	submap: 
+	key: C
+	keycode: 0
+	catchall: false
+	description: Session Menu
+	dispatcher: HL.Dispatcher(global)
+	arg: 143
+
+bind
+	flags: 
+	modmask: 64
+	submap: 
+	key: Escape
+	keycode: 0
+	catchall: false
+	description: Settings
+	dispatcher: HL.Dispatcher(global)
+	arg: 146
+
+bind
+	flags: locked, repeat
+	modmask: 0
+	submap: 
+	key: XF86AudioRaiseVolume
+	keycode: 0
+	catchall: false
+	description: 
+	dispatcher: HL.Dispatcher(exec_cmd)
+	arg: 149
+
+bind
+	flags: locked, repeat
+	modmask: 0
+	submap: 
+	key: XF86AudioLowerVolume
+	keycode: 0
+	catchall: false
+	description: 
+	dispatcher: HL.Dispatcher(exec_cmd)
+	arg: 152
+
+bind
+	flags: locked
+	modmask: 0
+	submap: 
+	key: XF86AudioMute
+	keycode: 0
+	catchall: false
+	description: 
+	dispatcher: HL.Dispatcher(exec_cmd)
+	arg: 155
+
+bind
+	flags: locked
+	modmask: 0
+	submap: 
+	key: XF86AudioMicMute
+	keycode: 0
+	catchall: false
+	description: 
+	dispatcher: HL.Dispatcher(exec_cmd)
+	arg: 158
+
+bind
+	flags: locked
+	modmask: 0
+	submap: 
+	key: XF86AudioPlay
+	keycode: 0
+	catchall: false
+	description: 
+	dispatcher: HL.Dispatcher(exec_cmd)
+	arg: 161
+
+bind
+	flags: locked
+	modmask: 0
+	submap: 
+	key: XF86AudioPause
+	keycode: 0
+	catchall: false
+	description: 
+	dispatcher: HL.Dispatcher(exec_cmd)
+	arg: 164
+
+bind
+	flags: locked
+	modmask: 0
+	submap: 
+	key: XF86AudioNext
+	keycode: 0
+	catchall: false
+	description: 
+	dispatcher: HL.Dispatcher(exec_cmd)
+	arg: 167
+
+bind
+	flags: locked
+	modmask: 0
+	submap: 
+	key: XF86AudioPrev
+	keycode: 0
+	catchall: false
+	description: 
+	dispatcher: HL.Dispatcher(exec_cmd)
+	arg: 170
+
+bind
+	flags: 
+	modmask: 64
+	submap: 
+	key: P
+	keycode: 0
+	catchall: false
+	description: 
+	dispatcher: HL.Dispatcher(exec_cmd)
+	arg: 173
+
+bind
+	flags: 
+	modmask: 0
+	submap: 
+	key: Print
+	keycode: 0
+	catchall: false
+	description: Region Screenshot
+	dispatcher: HL.Dispatcher(global)
+	arg: 176
+
+bind
+	flags: 
+	modmask: 64
+	submap: 
+	key: Print
+	keycode: 0
+	catchall: false
+	description: Fullscreen Screenshot
+	dispatcher: HL.Dispatcher(exec_cmd)
+	arg: 179
+
+bind
+	flags: 
+	modmask: 65
+	submap: 
+	key: W
+	keycode: 0
+	catchall: false
+	description: Wallpaper Selector
+	dispatcher: HL.Dispatcher(global)
+	arg: 182
+
+bind
+	flags: 
+	modmask: 64
+	submap: 
+	key: V
+	keycode: 0
+	catchall: false
+	description: Clipboard
+	dispatcher: HL.Dispatcher(global)
+	arg: 185
+
+bind
+	flags: 
+	modmask: 64
+	submap: 
+	key: A
+	keycode: 0
+	catchall: false
+	description: Notifications
+	dispatcher: HL.Dispatcher(global)
+	arg: 188
+
+bind
+	flags: 
+	modmask: 64
+	submap: 
+	key: 1
+	keycode: 0
+	catchall: false
+	description: 
+	dispatcher: HL.Dispatcher(focus)
+	arg: 191
+
+bind
+	flags: 
+	modmask: 64
+	submap: 
+	key: 2
+	keycode: 0
+	catchall: false
+	description: 
+	dispatcher: HL.Dispatcher(focus)
+	arg: 194
+
+bind
+	flags: 
+	modmask: 64
+	submap: 
+	key: 3
+	keycode: 0
+	catchall: false
+	description: 
+	dispatcher: HL.Dispatcher(focus)
+	arg: 197
+
+bind
+	flags: 
+	modmask: 72
+	submap: 
+	key: 1
+	keycode: 0
+	catchall: false
+	description: 
+	dispatcher: HL.Dispatcher(focus)
+	arg: 200
+
+bind
+	flags: 
+	modmask: 72
+	submap: 
+	key: 2
+	keycode: 0
+	catchall: false
+	description: 
+	dispatcher: HL.Dispatcher(focus)
+	arg: 203
+
+bind
+	flags: 
+	modmask: 72
+	submap: 
+	key: 3
+	keycode: 0
+	catchall: false
+	description: 
+	dispatcher: HL.Dispatcher(focus)
+	arg: 206
+
+bind
+	flags: 
+	modmask: 68
+	submap: 
+	key: 1
+	keycode: 0
+	catchall: false
+	description: 
+	dispatcher: HL.Dispatcher(focus)
+	arg: 209
+
+bind
+	flags: 
+	modmask: 68
+	submap: 
+	key: 2
+	keycode: 0
+	catchall: false
+	description: 
+	dispatcher: HL.Dispatcher(focus)
+	arg: 212
+
+bind
+	flags: 
+	modmask: 68
+	submap: 
+	key: 3
+	keycode: 0
+	catchall: false
+	description: 
+	dispatcher: HL.Dispatcher(focus)
+	arg: 215
+
+bind
+	flags: 
+	modmask: 68
+	submap: 
+	key: Right
+	keycode: 0
+	catchall: false
+	description: 
+	dispatcher: HL.Dispatcher(focus)
+	arg: 218
+
+bind
+	flags: 
+	modmask: 68
+	submap: 
+	key: Left
+	keycode: 0
+	catchall: false
+	description: 
+	dispatcher: HL.Dispatcher(focus)
+	arg: 221
+
+bind
+	flags: 
+	modmask: 68
+	submap: 
+	key: Down
+	keycode: 0
+	catchall: false
+	description: 
+	dispatcher: HL.Dispatcher(focus)
+	arg: 224
+
+bind
+	flags: 
+	modmask: 64
+	submap: 
+	key: mouse_down
+	keycode: 0
+	catchall: false
+	description: 
+	dispatcher: HL.Dispatcher(focus)
+	arg: 227
+
+bind
+	flags: 
+	modmask: 64
+	submap: 
+	key: mouse_up
+	keycode: 0
+	catchall: false
+	description: 
+	dispatcher: HL.Dispatcher(focus)
+	arg: 230
+
+bind
+	flags: 
+	modmask: 68
+	submap: 
+	key: mouse_up
+	keycode: 0
+	catchall: false
+	description: 
+	dispatcher: HL.Dispatcher(focus)
+	arg: 233
+
+bind
+	flags: 
+	modmask: 68
+	submap: 
+	key: mouse_down
+	keycode: 0
+	catchall: false
+	description: 
+	dispatcher: HL.Dispatcher(focus)
+	arg: 236
+
+bind
+	flags: 
+	modmask: 65
+	submap: 
+	key: S
+	keycode: 0
+	catchall: false
+	description: 
+	dispatcher: HL.Dispatcher(move)
+	arg: 239
+
+bind
+	flags: 
+	modmask: 64
+	submap: 
+	key: S
+	keycode: 0
+	catchall: false
+	description: 
+	dispatcher: HL.Dispatcher(toggle_special)
+	arg: 242
+
+bind
+	flags: 
+	modmask: 64
+	submap: 
+	key: Return
+	keycode: 0
+	catchall: false
+	description: 
+	dispatcher: HL.Dispatcher(exec_cmd)
+	arg: 245
+
+bind
+	flags: 
+	modmask: 64
+	submap: 
+	key: D
+	keycode: 0
+	catchall: false
+	description: 
+	dispatcher: HL.Dispatcher(exec_cmd)
+	arg: 248
+
+bind
+	flags: 
+	modmask: 64
+	submap: 
+	key: Q
+	keycode: 0
+	catchall: false
+	description: 
+	dispatcher: HL.Dispatcher(close)
+	arg: 251
+
+bind
+	flags: 
+	modmask: 64
+	submap: 
+	key: M
+	keycode: 0
+	catchall: false
+	description: 
+	dispatcher: HL.Dispatcher(exit)
+	arg: 254
+
+

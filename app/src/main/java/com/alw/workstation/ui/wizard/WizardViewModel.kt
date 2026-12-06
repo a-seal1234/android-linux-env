@@ -265,8 +265,15 @@ class WizardViewModel(
         }
 
         val driverMode = when (state.driverOption) {
-            DriverStoreOption.ONLINE_RELEASE, DriverStoreOption.LOCAL_ARCHIVE -> StackProfile.DriverMode.TURNIP_KGSL
+            DriverStoreOption.ONLINE_RELEASE -> StackProfile.DriverMode.FREEDRENO_KGSL
+            DriverStoreOption.LOCAL_ARCHIVE -> StackProfile.DriverMode.TURNIP_KGSL
             DriverStoreOption.SOFTWARE_FALLBACK -> StackProfile.DriverMode.LLVMPIPE
+        }
+
+        val mesaLoaderOverride = when (driverMode) {
+            StackProfile.DriverMode.FREEDRENO_KGSL -> "kgsl"
+            StackProfile.DriverMode.LLVMPIPE -> "llvmpipe"
+            else -> baseProfile.gpu.mesaLoaderOverride
         }
 
         val externalDriverId = when (state.driverOption) {
@@ -288,6 +295,7 @@ class WizardViewModel(
             ),
             gpu = baseProfile.gpu.copy(
                 driverMode = driverMode,
+                mesaLoaderOverride = mesaLoaderOverride,
                 externalDriverId = externalDriverId
             )
         )
@@ -382,7 +390,7 @@ class WizardViewModel(
                                 val downloadedMb = progress.bytesDownloaded / 1024 / 1024
                                 val totalMb = progress.totalBytes?.let { it / 1024 / 1024 }
                                 val desc = if (totalMb != null) {
-                                    "Downloading rootfs: $downloadedMb MB / $totalMb MB (${progress.percent}%) · %.1f MB/s".format(speedMb)
+                                    "Downloading rootfs: $downloadedMb MB / $totalMb MB (${progress.percent}%) · ${String.format("%.1f", speedMb)} MB/s"
                                 } else {
                                     "Downloading rootfs: $downloadedMb MB · %.1f MB/s".format(speedMb)
                                 }

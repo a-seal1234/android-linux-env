@@ -875,6 +875,39 @@ int prctl(int option, ...) {
     return real_prctl(option, a2, a3, a4, a5);
 }
 
+ssize_t sendmsg(int sockfd, const struct msghdr *msg, int flags) {
+    resolve_syms();
+    if (!real_sendmsg) return raw_syscall6(SYS_sendmsg, sockfd, (long)msg, flags, 0, 0, 0);
+    if (msg && msg->msg_control && msg->msg_controllen > 0 && msg->msg_controllen <= 4096) {
+        int has_cred = 0;
+        for (struct cmsghdr *cm = CMSG_FIRSTHDR(msg); cm != NULL; cm = CMSG_NXTHDR((struct msghdr *)msg, cm)) {
+            if (cm->cmsg_level == SOL_SOCKET && cm->cmsg_type == SCM_CREDENTIALS &&
+                cm->cmsg_len >= CMSG_LEN(sizeof(struct ucred))) {
+                has_cred = 1;
+                break;
+            }
+        }
+        if (has_cred) {
+            uint8_t ctrl_copy[4096];
+            memcpy(ctrl_copy, msg->msg_control, msg->msg_controllen);
+            struct msghdr copy = *msg;
+            copy.msg_control = ctrl_copy;
+            uid_t ruid = (uid_t)raw_syscall6(SYS_getuid, 0, 0, 0, 0, 0, 0);
+            gid_t rgid = (gid_t)raw_syscall6(SYS_getgid, 0, 0, 0, 0, 0, 0);
+            for (struct cmsghdr *cm = CMSG_FIRSTHDR(&copy); cm != NULL; cm = CMSG_NXTHDR(&copy, cm)) {
+                if (cm->cmsg_level == SOL_SOCKET && cm->cmsg_type == SCM_CREDENTIALS &&
+                    cm->cmsg_len >= CMSG_LEN(sizeof(struct ucred))) {
+                    struct ucred *uc = (struct ucred *)CMSG_DATA(cm);
+                    uc->uid = ruid;
+                    uc->gid = rgid;
+                }
+            }
+            return real_sendmsg(sockfd, &copy, flags);
+        }
+    }
+    return real_sendmsg(sockfd, msg, flags);
+}
+
 /* Fake root (UID/GID 0) so dbus-run-session, Hyprland, and pacman work without /etc/passwd Android UID */
 uid_t getuid(void) { return 0; }
 uid_t geteuid(void) { return 0; }

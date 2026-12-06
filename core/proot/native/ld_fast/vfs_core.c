@@ -70,6 +70,7 @@ int (*real_mkostemp64)(char *, int) = NULL;
 char *(*real_mkdtemp)(char *) = NULL;
 int (*real_bind)(int, const struct sockaddr *, socklen_t) = NULL;
 int (*real_connect)(int, const struct sockaddr *, socklen_t) = NULL;
+ssize_t (*real_sendmsg)(int, const struct msghdr *, int) = NULL;
 ssize_t (*real_sendto)(int, const void *, size_t, int, const struct sockaddr *, socklen_t) = NULL;
 int (*real_socket)(int, int, int) = NULL;
 ssize_t (*real_recvfrom)(int, void *, size_t, int, const struct sockaddr *,
@@ -85,6 +86,9 @@ struct hostent *(*real_gethostbyname)(const char *) = NULL;
 struct hostent *(*real_gethostbyname2)(const char *, int) = NULL;
 int (*real_prctl)(int, ...) = NULL;
 int (*real_sigaction)(int, const struct sigaction *, struct sigaction *) = NULL;
+alw_sighandler_t (*real_signal)(int, alw_sighandler_t) = NULL;
+int (*real_sigprocmask)(int, const sigset_t *, sigset_t *) = NULL;
+int (*real_pthread_sigmask)(int, const sigset_t *, sigset_t *) = NULL;
 int (*real_getpwuid_r)(uid_t, struct passwd *, char *, size_t, struct passwd **) = NULL;
 int (*real_fstat)(int, struct stat *) = NULL;
 int (*real_fstat64)(int, struct stat64 *) = NULL;
@@ -183,6 +187,7 @@ void resolve_syms(void) {
     real_mkdtemp = dlsym(RTLD_NEXT, "mkdtemp");
     real_bind = dlsym(RTLD_NEXT, "bind");
     real_connect = dlsym(RTLD_NEXT, "connect");
+    real_sendmsg = dlsym(RTLD_NEXT, "sendmsg");
     real_sendto = dlsym(RTLD_NEXT, "sendto");
     real_socket = dlsym(RTLD_NEXT, "socket");
     real_recvfrom = dlsym(RTLD_NEXT, "recvfrom");
@@ -194,6 +199,9 @@ void resolve_syms(void) {
     real_gethostbyname2 = dlsym(RTLD_NEXT, "gethostbyname2");
     real_prctl = dlsym(RTLD_NEXT, "prctl");
     real_sigaction = dlsym(RTLD_NEXT, "sigaction");
+    real_signal = dlsym(RTLD_NEXT, "signal");
+    real_sigprocmask = dlsym(RTLD_NEXT, "sigprocmask");
+    real_pthread_sigmask = dlsym(RTLD_NEXT, "pthread_sigmask");
     real_getpwuid_r = dlsym(RTLD_NEXT, "getpwuid_r");
     real_fstat = dlsym(RTLD_NEXT, "fstat");
     real_statvfs = dlsym(RTLD_NEXT, "statvfs");
@@ -230,12 +238,21 @@ static void install_sigsys_handler(void) {
     if (!real_sigaction) {
         real_sigaction = dlsym(RTLD_NEXT, "sigaction");
     }
+    if (!real_sigprocmask) {
+        real_sigprocmask = dlsym(RTLD_NEXT, "sigprocmask");
+    }
     struct sigaction sa;
     memset(&sa, 0, sizeof(sa));
     sa.sa_sigaction = sigsys_enosys_handler;
     sa.sa_flags = SA_SIGINFO | SA_RESTART;
     if (real_sigaction) {
         real_sigaction(SIGSYS, &sa, NULL);
+    }
+    if (real_sigprocmask) {
+        sigset_t unblk;
+        sigemptyset(&unblk);
+        sigaddset(&unblk, SIGSYS);
+        real_sigprocmask(SIG_UNBLOCK, &unblk, NULL);
     }
 }
 
@@ -255,7 +272,52 @@ int sigaction(int signum, const struct sigaction *act, struct sigaction *oldact)
     return real_sigaction(signum, act, oldact);
 }
 
-__attribute__((constructor))
+alw_sighandler_t signal(int signum, alw_sighandler_t handler) {
+    if (!real_signal) {
+        real_signal = dlsym(RTLD_NEXT, "signal");
+    }
+    if (!real_signal) {
+        errno = ENOSYS;
+        return SIG_ERR;
+    }
+    if (signum == SIGSYS && handler != SIG_IGN) {
+        return SIG_DFL;
+    }
+    return real_signal(signum, handler);
+}
+
+int sigprocmask(int how, const sigset_t *set, sigset_t *oldset) {
+    if (!real_sigprocmask) {
+        real_sigprocmask = dlsym(RTLD_NEXT, "sigprocmask");
+    }
+    if (!real_sigprocmask) {
+        errno = ENOSYS;
+        return -1;
+    }
+    if (set && (how == SIG_BLOCK || how == SIG_SETMASK) && sigismember(set, SIGSYS) == 1) {
+        sigset_t clean = *set;
+        sigdelset(&clean, SIGSYS);
+        return real_sigprocmask(how, &clean, oldset);
+    }
+    return real_sigprocmask(how, set, oldset);
+}
+
+int pthread_sigmask(int how, const sigset_t *set, sigset_t *oldset) {
+    if (!real_pthread_sigmask) {
+        real_pthread_sigmask = dlsym(RTLD_NEXT, "pthread_sigmask");
+    }
+    if (!real_pthread_sigmask) {
+        return ENOSYS;
+    }
+    if (set && (how == SIG_BLOCK || how == SIG_SETMASK) && sigismember(set, SIGSYS) == 1) {
+        sigset_t clean = *set;
+        sigdelset(&clean, SIGSYS);
+        return real_pthread_sigmask(how, &clean, oldset);
+    }
+    return real_pthread_sigmask(how, set, oldset);
+}
+
+__attribute__((constructor(101)))
 void vfs_preload_init(void) {
     if (g_initialized || g_in_init) return;
     pthread_mutex_lock(&g_init_lock);

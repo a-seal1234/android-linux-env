@@ -53,9 +53,9 @@ class DriverStoreViewModelTest {
         assertTrue(state.installedDrivers.isEmpty())
         assertNull(state.activeDriverVersion)
 
-        val mesa25 = state.onlineReleases.find { it.version.contains("25.0.0") }
-        assertNotNull(mesa25)
-        assertTrue(mesa25!!.supportedGpus.contains("Adreno 825 (A8xx)"))
+        val mesa27 = state.onlineReleases.find { it.version.contains("27.0.0") }
+        assertNotNull(mesa27)
+        assertTrue(mesa27!!.supportedGpus.contains("Adreno 825 (A8xx)"))
     }
 
     @Test

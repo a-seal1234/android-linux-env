@@ -21,11 +21,11 @@ class GitHubReleaseFetcherTest {
         val releases = fetcher.listAvailableReleases()
 
         assertTrue(releases.isNotEmpty())
-        val mesa25 = releases.find { it.version.contains("25.0.0") }
-        assertNotNull(mesa25)
-        assertTrue(mesa25!!.supportedGpus.contains("Adreno 825 (A8xx)"))
-        assertTrue(mesa25.isRecommended)
-        assertEquals("1.4.0", mesa25.apiVersion)
+        val mesa27 = releases.find { it.version.contains("27.0.0") }
+        assertNotNull(mesa27)
+        assertTrue(mesa27!!.supportedGpus.contains("Adreno 825 (A8xx)"))
+        assertTrue(mesa27.isRecommended)
+        assertEquals("1.4.0", mesa27.apiVersion)
     }
 
     @Test

@@ -298,7 +298,7 @@ export QSG_RENDER_LOOP="${'$'}{QSG_RENDER_LOOP:-basic}"
 #   ALW_GL_BACKEND=freedreno -> Mesa freedreno Gallium on /dev/kgsl-3d0 (no Vulkan)
 #   ALW_GL_BACKEND=zink      -> Mesa Zink over Turnip Vulkan
 if [ -z "${'$'}ALW_GL_BACKEND" ]; then
-    if [ -d /opt/angle/lib ]; then ALW_GL_BACKEND=angle; else ALW_GL_BACKEND=zink; fi
+    if [ -d /opt/angle/lib ]; then ALW_GL_BACKEND=angle; else ALW_GL_BACKEND=freedreno; fi
 fi
 export ALW_GL_BACKEND
 case "${'$'}ALW_GL_BACKEND" in
@@ -328,8 +328,14 @@ case "${'$'}ALW_GL_BACKEND" in
         ;;
 esac
 if [ "${'$'}ALW_GL_BACKEND" = "zink" ]; then
-    export MESA_LOADER_DRIVER_OVERRIDE="${'$'}{MESA_LOADER_DRIVER_OVERRIDE:-zink}"
-    export GALLIUM_DRIVER="${'$'}{GALLIUM_DRIVER:-zink}"
+    if [ -d /opt/drivers/turnip/active ] || grep -qa "kgsl-3d0" /usr/lib/libvulkan_freedreno.so 2>/dev/null || [ "${'$'}{ALW_FORCE_ZINK:-0}" = "1" ]; then
+        export MESA_LOADER_DRIVER_OVERRIDE=zink
+        export GALLIUM_DRIVER=zink
+    else
+        export LIBGL_ALWAYS_SOFTWARE=1
+        export MESA_LOADER_DRIVER_OVERRIDE=llvmpipe
+        export GALLIUM_DRIVER=llvmpipe
+    fi
 fi
 """
 
@@ -657,6 +663,20 @@ done
 if [ "${'$'}has_reload" = 0 ]; then set -- -o auto_reload_config=-1 "${'$'}@"; fi
 if [ "${'$'}has_si" = 0 ]; then set -- -o shell_integration=disabled "${'$'}@"; fi
 exec /usr/bin/kitty "${'$'}@"
+"""
+
+    /**
+     * cliphist shim (precedes /usr/bin in PATH).
+     *
+     * cliphist is a Go binary whose raw syscalls bypass libvfs_preload.so under LD_FAST,
+     * causing `mkdir /home: read-only file system` when creating its cache DB. Pointing
+     * XDG_CACHE_HOME at the real host-writable fakefs temp directory fixes it cleanly.
+     */
+    const val CLIPHIST_SHIM = """#!/bin/sh
+if [ -n "${'$'}ALW_LD_FAST_FAKEFS" ]; then
+    export XDG_CACHE_HOME="${'$'}ALW_LD_FAST_FAKEFS/tmp/cliphist-cache"
+fi
+exec /usr/bin/cliphist "${'$'}@"
 """
 
     const val ALW_HOST_QUERY_SHIM = """#!/bin/sh
@@ -1065,6 +1085,7 @@ exec "${'$'}@"
             "alw-host-query" to ALW_HOST_QUERY_SHIM,
             "alw-gui-run" to ALW_GUI_RUN_SHIM,
             "kitty" to KITTY_SHIM,
+            "cliphist" to CLIPHIST_SHIM,
             "brightnessctl" to BRIGHTNESSCTL_SHIM,
             "wpctl" to WPCTL_SHIM,
             "pamixer" to PAMIXER_SHIM,

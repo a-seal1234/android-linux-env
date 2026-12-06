@@ -48,6 +48,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.alw.workstation.bridge.wayland.audio.AudioStatus
 import com.alw.workstation.bridge.wayland.input.InputProfile
+import com.alw.workstation.bridge.wayland.input.TouchMode
 import com.alw.workstation.core.session.SessionState
 
 /** Compact, touch-friendly HUD button (render-scale cycler, sticky CTRL). */
@@ -86,6 +87,8 @@ fun FloatingControlPill(
     onCycleRenderScale: (() -> Unit)? = null,
     ctrlLatched: Boolean = false,
     onToggleCtrl: (() -> Unit)? = null,
+    touchMode: TouchMode = TouchMode.DIRECT_TOUCH,
+    onSwitchTouchMode: ((TouchMode) -> Unit)? = null,
     onDrag: ((Offset) -> Unit)? = null,
     modifier: Modifier = Modifier
 ) {
@@ -312,6 +315,36 @@ fun FloatingControlPill(
                             onClick = { onSwitchInputProfile(InputProfile.GAMING_RAW) },
                             modifier = Modifier.weight(1f)
                         )
+                    }
+
+                    if (onSwitchTouchMode != null) {
+                        Spacer(modifier = Modifier.height(10.dp))
+                        Text(
+                            text = "Touch Interaction",
+                            color = Color.LightGray,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                        Spacer(modifier = Modifier.height(6.dp))
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            InputModeButton(
+                                label = "Direct Touch",
+                                subLabel = "Tap & multi-touch",
+                                isSelected = touchMode == TouchMode.DIRECT_TOUCH,
+                                onClick = { onSwitchTouchMode(TouchMode.DIRECT_TOUCH) },
+                                modifier = Modifier.weight(1f)
+                            )
+                            InputModeButton(
+                                label = "Trackpad",
+                                subLabel = "Relative cursor",
+                                isSelected = touchMode == TouchMode.TRACKPAD,
+                                onClick = { onSwitchTouchMode(TouchMode.TRACKPAD) },
+                                modifier = Modifier.weight(1f)
+                            )
+                        }
                     }
 
                     Spacer(modifier = Modifier.height(14.dp))

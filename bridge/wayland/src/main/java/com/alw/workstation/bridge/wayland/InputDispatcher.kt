@@ -1,12 +1,19 @@
 package com.alw.workstation.bridge.wayland
 
+import android.os.SystemClock
 import android.view.InputDevice
 import android.view.KeyEvent
 import android.view.MotionEvent
 import com.alw.workstation.bridge.wayland.input.DefaultMotionEventStylusProvider
 import com.alw.workstation.bridge.wayland.input.EvdevKeyMap
+import com.alw.workstation.bridge.wayland.input.GestureAction
+import com.alw.workstation.bridge.wayland.input.GestureConfig
+import com.alw.workstation.bridge.wayland.input.GestureSink
 import com.alw.workstation.bridge.wayland.input.InputProfile
 import com.alw.workstation.bridge.wayland.input.StylusDataProvider
+import com.alw.workstation.bridge.wayland.input.TouchGestureRecognizer
+import com.alw.workstation.bridge.wayland.input.TouchMode
+import com.alw.workstation.bridge.wayland.input.TouchPoint
 import com.alw.workstation.bridge.wayland.input.XiaomiPenStylusProvider
 
 /**
@@ -27,6 +34,61 @@ class InputDispatcher(
     private var lastStylusButtonMask = 0
     private var lastPointerButtonMask = 0
     private var lastTabletInProximity = false
+    private var lastStylusActiveTimeMs = 0L
+
+    /** Optional hook for session/UI-handled gesture actions (e.g. toggling guest OSK). */
+    var onGestureAction: ((GestureAction) -> Boolean)? = null
+
+    private val gestureSink = object : GestureSink {
+        override fun onPointerAbsolute(x: Float, y: Float) {
+            serverManager.sendPointerAbsolute(x, y)
+        }
+
+        override fun onPointerDelta(dx: Float, dy: Float) {
+            serverManager.sendPointerDelta(dx, dy)
+        }
+
+        override fun onPointerButton(buttonCode: Int, isDown: Boolean) {
+            serverManager.sendPointerButton(buttonCode, isDown)
+        }
+
+        override fun onPointerAxis(axis: Int, value: Float) {
+            serverManager.sendPointerAxis(axis, value)
+        }
+
+        override fun onGestureAction(action: GestureAction) {
+            android.util.Log.i("ALW::Gesture", "onGestureAction=$action")
+            if (onGestureAction?.invoke(action) == true) return
+            dispatchDefaultGestureKeyChord(action)
+        }
+
+        override fun onRawTouch(actionMasked: Int, touchId: Int, x: Float, y: Float) {
+            serverManager.sendTouchEvent(actionMasked, touchId, x, y)
+        }
+    }
+
+    private val touchGestureRecognizer = TouchGestureRecognizer(gestureSink)
+    private var gestureConfig = GestureConfig()
+
+    fun configureGestures(config: GestureConfig) {
+        gestureConfig = config
+        touchGestureRecognizer.mode = config.defaultMode
+        touchGestureRecognizer.tapSlopPx = config.tapSlopPx
+        touchGestureRecognizer.multiFingerTapSlopPx = config.multiFingerTapSlopPx
+        touchGestureRecognizer.swipeThresholdPx = config.swipeThresholdPx
+        touchGestureRecognizer.longPressMs = config.longPressMs
+        touchGestureRecognizer.scrollMultiplier = config.scrollMultiplier
+    }
+
+    var touchMode: TouchMode
+        get() = touchGestureRecognizer.mode
+        set(value) {
+            touchGestureRecognizer.mode = value
+        }
+
+    fun checkTouchLongPress(nowMs: Long = SystemClock.uptimeMillis()): Boolean {
+        return touchGestureRecognizer.checkLongPress(nowMs)
+    }
 
     fun handleMotionEvent(
         event: MotionEvent,
@@ -51,7 +113,7 @@ class InputDispatcher(
                     dispatchMouseEvent(event, surfaceWidth, surfaceHeight)
                     true
                 } else {
-                    dispatchTouchEvent(event)
+                    dispatchTouchEvent(event, surfaceWidth)
                     true
                 }
             }
@@ -76,6 +138,7 @@ class InputDispatcher(
         surfaceWidth: Int,
         surfaceHeight: Int
     ) {
+        lastStylusActiveTimeMs = event.eventTime.takeIf { it > 0L } ?: SystemClock.uptimeMillis()
         val frame = stylusProvider.parseMotionEvent(event, surfaceWidth, surfaceHeight)
 
         // Proximity notifications
@@ -241,29 +304,114 @@ class InputDispatcher(
 
     private var surfaceScale: Float = 1f
 
-    private fun dispatchTouchEvent(event: MotionEvent) {
-        val action = event.actionMasked
-        val pointerIndex = event.actionIndex
-        val pointerId = event.getPointerId(pointerIndex)
-        val x = event.getX(pointerIndex)
-        val y = event.getY(pointerIndex)
+    private fun dispatchTouchEvent(event: MotionEvent, surfaceWidth: Int = 0) {
+        val nowMs = event.eventTime.takeIf { it > 0L } ?: SystemClock.uptimeMillis()
+        val palmCooldownActive = lastStylusActiveTimeMs > 0L &&
+            (nowMs - lastStylusActiveTimeMs) < PALM_COOLDOWN_MS
 
-        serverManager.sendTouchEvent(action, pointerId, x, y)
+        if (lastTabletInProximity || palmCooldownActive) {
+            touchGestureRecognizer.cancelActive()
+            return
+        }
 
-        // Single finger touch drives pointer for desktop compositors
-        if (event.pointerCount == 1) {
-            serverManager.sendPointerAbsolute(x, y)
-            when (action) {
-                MotionEvent.ACTION_DOWN -> {
-                    serverManager.sendPointerButton(1, true)
-                    lastPointerButtonMask = 1
+        val count = maxOf(event.pointerCount, 1)
+        val pointers = ArrayList<TouchPoint>(count)
+        for (i in 0 until count) {
+            val rawX = event.getX(i)
+            val rawY = event.getY(i)
+            pointers.add(
+                TouchPoint(
+                    id = event.getPointerId(i),
+                    x = rawX,
+                    y = rawY,
+                    rawX = rawX,
+                    rawY = rawY
+                )
+            )
+        }
+
+        val isCanceled = (event.flags and MotionEvent.FLAG_CANCELED) != 0 ||
+            event.actionMasked == MotionEvent.ACTION_CANCEL
+        touchGestureRecognizer.onTouchFrame(
+            actionMasked = event.actionMasked,
+            actionIndex = event.actionIndex,
+            isCanceled = isCanceled,
+            eventTimeMs = nowMs,
+            pointers = pointers
+        )
+    }
+
+    private fun dispatchDefaultGestureKeyChord(action: GestureAction) {
+        val customChord = gestureConfig.bindings[action]
+        if (!customChord.isNullOrEmpty() && dispatchKeyChordString(customChord)) {
+            return
+        }
+        val targetKey = when (action) {
+            GestureAction.WORKSPACE_PREV -> 105 // KEY_LEFT
+            GestureAction.WORKSPACE_NEXT -> 106 // KEY_RIGHT
+            GestureAction.APP_LAUNCHER -> 32    // KEY_D
+            GestureAction.CLOSE_WINDOW -> 16    // KEY_Q
+            GestureAction.OPEN_TERMINAL -> 28   // KEY_ENTER
+            GestureAction.TOGGLE_KEYBOARD -> 37 // KEY_K
+        }
+        serverManager.sendKey(125, true, KeyEvent.META_META_ON)
+        serverManager.sendKey(targetKey, true, KeyEvent.META_META_ON)
+        serverManager.sendKey(targetKey, false, KeyEvent.META_META_ON)
+        serverManager.sendKey(125, false, 0)
+    }
+
+    private fun dispatchKeyChordString(chord: String): Boolean {
+        val parts = chord.split("+").map { it.trim().uppercase() }.filter { it.isNotEmpty() }
+        if (parts.isEmpty()) return false
+        var metaState = 0
+        val modScans = mutableListOf<Int>()
+        var mainScan = 0
+        for (part in parts) {
+            when (part) {
+                "SUPER", "META", "LOGO" -> {
+                    metaState = metaState or KeyEvent.META_META_ON
+                    modScans.add(125)
                 }
-                MotionEvent.ACTION_UP -> {
-                    serverManager.sendPointerButton(1, false)
-                    lastPointerButtonMask = 0
+                "CTRL", "CONTROL" -> {
+                    metaState = metaState or KeyEvent.META_CTRL_ON
+                    modScans.add(29)
                 }
+                "ALT" -> {
+                    metaState = metaState or KeyEvent.META_ALT_ON
+                    modScans.add(56)
+                }
+                "SHIFT" -> {
+                    metaState = metaState or KeyEvent.META_SHIFT_ON
+                    modScans.add(42)
+                }
+                else -> mainScan = namedKeyToEvdev(part)
             }
         }
+        if (mainScan == 0) return false
+        for (mod in modScans) serverManager.sendKey(mod, true, metaState)
+        serverManager.sendKey(mainScan, true, metaState)
+        serverManager.sendKey(mainScan, false, metaState)
+        for (mod in modScans.asReversed()) serverManager.sendKey(mod, false, 0)
+        return true
+    }
+
+    private fun namedKeyToEvdev(name: String): Int = when (name) {
+        "LEFT" -> 105
+        "RIGHT" -> 106
+        "UP" -> 103
+        "DOWN" -> 108
+        "ENTER", "RETURN" -> 28
+        "TAB" -> 15
+        "ESC", "ESCAPE" -> 1
+        "SPACE" -> 57
+        "BACKSPACE" -> 14
+        else -> if (name.length == 1 && name[0] in 'A'..'Z') {
+            EvdevKeyMap.evdevFor(KeyEvent.KEYCODE_A + (name[0] - 'A'))
+        } else 0
+    }
+
+    companion object {
+        private const val PALM_COOLDOWN_MS = 250L
     }
 
     fun handleKeyEvent(event: KeyEvent): Boolean {

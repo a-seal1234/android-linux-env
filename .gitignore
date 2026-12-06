@@ -23,6 +23,8 @@ files/runtime/
 *.tar.xz
 *.tar.gz
 *.tar.zst
+backups/
+backup/
 
 # OS & temporary files
 .DS_Store

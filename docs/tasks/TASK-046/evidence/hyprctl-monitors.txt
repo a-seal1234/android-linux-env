@@ -1,0 +1,39 @@
+Monitor WAYLAND-1 (ID 0):
+	3200x2136@60.00000 at 0x0
+	description: 
+	make: 
+	model: 
+	physical size (mm): 0x0
+	serial: 
+	active workspace: 4 (4)
+	special workspace:  ()
+	reserved: 0 48 0 85
+	scale: 1.6
+	transform: 0
+	focused: yes
+	dpmsStatus: 1
+	vrr: false
+	solitary: 0
+	solitaryBlockedBy: windowed mode,missing candidate
+	activelyTearing: false
+	tearingBlockedBy: next frame is not torn,user settings,not supported by monitor,missing candidate
+	directScanoutTo: 0
+	directScanoutBlockedBy: windowed mode,software renders/cursors,missing candidate
+	disabled: false
+	currentFormat: XRGB8888
+	mirrorOf: none
+	availableModes: 3200x2136@60.00Hz 
+	colorManagementPreset: srgb
+	sdrBrightness: 1
+	sdrSaturation: 1
+	sdrMinLuminance: 0.2
+	sdrMaxLuminance: 80
+	hardwareCursorsInUse: false
+	hardwareDetails:
+		backend: wayland
+		hdr: no
+		chroma: no
+		bt2020: no
+		vrrCapable: no
+
+

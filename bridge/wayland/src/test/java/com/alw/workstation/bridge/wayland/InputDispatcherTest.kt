@@ -161,11 +161,12 @@ class InputDispatcherTest {
 
         dispatcher.handleMotionEvent(mockEvent, 3200, 2136)
 
-        // A real finger still goes to the touch path (raw view pixels, pointer driven).
+        // A real finger still goes to the touch path (raw view pixels) without prematurely
+        // firing a pointer click on ACTION_DOWN before tap/multi-finger gestures resolve.
         assertEquals(1, serverManager.mockTouchEvents.size)
         assertEquals(320f, serverManager.mockTouchEvents[0].x, 0.001f)
         assertEquals(240f, serverManager.mockTouchEvents[0].y, 0.001f)
-        assertEquals(1, serverManager.mockPointer.buttonMask)
+        assertEquals(0, serverManager.mockPointer.buttonMask)
     }
 
     @Test
@@ -287,9 +288,14 @@ class InputDispatcherTest {
         val handled = dispatcher.handleMotionEvent(mockEvent, 1920, 1080)
         assertTrue(handled)
 
+        // Complete the tap on ACTION_UP -> pointer moves to (320, 240) and clicks BTN_LEFT (272)
+        `when`(mockEvent.actionMasked).thenReturn(MotionEvent.ACTION_UP)
+        `when`(mockEvent.eventTime).thenReturn(50L)
+        dispatcher.handleMotionEvent(mockEvent, 1920, 1080)
+
         assertEquals(320f, serverManager.mockPointer.x, 0.001f)
         assertEquals(240f, serverManager.mockPointer.y, 0.001f)
-        assertEquals(1, serverManager.mockPointer.buttonMask)
+        assertEquals(0, serverManager.mockPointer.buttonMask)
     }
 
     @Test

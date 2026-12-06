@@ -77,6 +77,14 @@ class ArchProvisioner(
         scriptFile.setExecutable(true, false)
         scriptFile.setReadable(true, false)
 
+        // PRoot bind-mounts fakefs/tmp over /tmp, so mirror the script there too.
+        val fakeTmpDir = File(rootfsDir.parentFile?.parentFile, "fakefs/tmp").apply { mkdirs() }
+        File(fakeTmpDir, "alw-provision.sh").apply {
+            writeText(scriptContent)
+            setExecutable(true, false)
+            setReadable(true, false)
+        }
+
         val sessionRuntimeDir = dirs.getRuntimeSocketDir("provisioning-${profile.distro.rootfsId}")
         if (!sessionRuntimeDir.exists()) {
             sessionRuntimeDir.mkdirs()

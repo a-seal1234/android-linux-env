@@ -27,6 +27,10 @@ class WaylandSurfaceView @JvmOverloads constructor(
     defStyleAttr: Int = 0
 ) : SurfaceView(context, attrs, defStyleAttr), SurfaceHolder.Callback {
 
+    private val longPressRunnable = Runnable {
+        inputDispatcher?.checkTouchLongPress()
+    }
+
     var serverManager: WaylandServerManager? = null
     var inputDispatcher: InputDispatcher? = null
         set(value) {
@@ -255,6 +259,19 @@ class WaylandSurfaceView @JvmOverloads constructor(
 
     override fun onTouchEvent(event: MotionEvent): Boolean {
         if (!hasFocus()) requestFocus()
+        when (event.actionMasked) {
+            MotionEvent.ACTION_DOWN -> {
+                removeCallbacks(longPressRunnable)
+                if (event.getToolType(0) == MotionEvent.TOOL_TYPE_FINGER) {
+                    postDelayed(longPressRunnable, 420L)
+                }
+            }
+            MotionEvent.ACTION_POINTER_DOWN,
+            MotionEvent.ACTION_UP,
+            MotionEvent.ACTION_CANCEL -> {
+                removeCallbacks(longPressRunnable)
+            }
+        }
         if (isCoalesceableMotion(event)) {
             return queueCoalescedMotion(event)
         }

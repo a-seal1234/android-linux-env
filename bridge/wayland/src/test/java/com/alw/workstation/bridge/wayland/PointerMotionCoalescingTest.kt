@@ -44,6 +44,17 @@ class PointerMotionCoalescingTest {
             }
         }
 
+        val downEvent = mock(MotionEvent::class.java).apply {
+            `when`(getToolType(0)).thenReturn(MotionEvent.TOOL_TYPE_FINGER)
+            `when`(actionMasked).thenReturn(MotionEvent.ACTION_DOWN)
+            `when`(actionIndex).thenReturn(0)
+            `when`(getPointerId(0)).thenReturn(1)
+            `when`(getX(0)).thenReturn(0f)
+            `when`(getY(0)).thenReturn(0f)
+            `when`(pointerCount).thenReturn(1)
+        }
+        dispatcher.handleMotionEvent(downEvent, 1920, 1080)
+
         // 3 high-frequency touch move events arrive before VSync
         val move1 = mock(MotionEvent::class.java).apply {
             `when`(getToolType(0)).thenReturn(MotionEvent.TOOL_TYPE_FINGER)
@@ -80,8 +91,8 @@ class PointerMotionCoalescingTest {
         // Only move3 should be flushed on the VSync tick
         flush()
 
-        assertEquals(1, serverManager.mockTouchEvents.size)
-        val touch = serverManager.mockTouchEvents[0]
+        assertEquals(2, serverManager.mockTouchEvents.size)
+        val touch = serverManager.mockTouchEvents.last()
         assertEquals(150f, touch.x, 0.001f)
         assertEquals(200f, touch.y, 0.001f)
         assertEquals(150f, serverManager.mockPointer.x, 0.001f)

@@ -80,6 +80,7 @@ bool WaylandSurfaceServer::start(const std::string& socketDir, int width, int he
     startAhbPoolServer();
     m_serverThread = std::thread(&WaylandSurfaceServer::eventLoop, this);
     m_pacingThread = std::thread(&WaylandSurfaceServer::pacingLoop, this);
+    m_clipboardRelay.start(m_socketDir, this);
 
     LOGI("Wayland protocol server started on %s (%dx%d @ scale %.2f)",
          m_socketPath.c_str(), m_width, m_height, m_scale);
@@ -91,6 +92,7 @@ void WaylandSurfaceServer::stop() {
     if (!m_running.exchange(false)) return;
 
     LOGI("Stopping Wayland surface server...");
+    m_clipboardRelay.stop();
     stopAhbPoolServer();
     wakePacingThread();
     if (m_pacingThread.joinable()) {

@@ -137,14 +137,26 @@ class LdFastRunner(
 
         val guestArgv = mutableListOf<String>()
         if (customExecCommand == null && execCmd != "startplasma-wayland" && !execCmd.contains("dbus-run-session")) {
-            guestArgv.add("/usr/bin/dbus-run-session")
-            guestArgv.add("--")
+            val targetGuest = resolveGuestBinary(execCmd, rootfsDir)
+            val innerArgs = buildList {
+                add(targetGuest)
+                if (execCmd == "start-hyprland") add("--")
+                addAll(execArgs)
+            }.joinToString(" ") { "'${it.replace("'", "'\\''")}'" }
+            guestArgv.add("/usr/bin/bash")
+            guestArgv.add("-c")
+            guestArgv.add(
+                "dbus-daemon --session --fork --address=unix:path=/tmp/rt/dbus.sock >/dev/null 2>&1 || true; " +
+                    "export DBUS_SESSION_BUS_ADDRESS=unix:path=/tmp/rt/dbus.sock; " +
+                    "exec $innerArgs"
+            )
+        } else {
+            guestArgv.add(resolveGuestBinary(execCmd, rootfsDir))
+            if (execCmd == "start-hyprland") {
+                guestArgv.add("--")
+            }
+            guestArgv.addAll(execArgs)
         }
-        guestArgv.add(resolveGuestBinary(execCmd, rootfsDir))
-        if (execCmd == "start-hyprland") {
-            guestArgv.add("--")
-        }
-        guestArgv.addAll(execArgs)
 
         val targetVirtualPath = guestArgv.first()
         val targetHostPath = resolveHostSymlink(rootfsDir, targetVirtualPath)

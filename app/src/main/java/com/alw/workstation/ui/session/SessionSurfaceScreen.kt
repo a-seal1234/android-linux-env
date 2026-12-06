@@ -28,6 +28,8 @@ import androidx.compose.ui.window.PopupProperties
 import com.alw.workstation.bridge.wayland.InputDispatcher
 import com.alw.workstation.bridge.wayland.WaylandServerManager
 import com.alw.workstation.bridge.wayland.WaylandSurfaceView
+import com.alw.workstation.bridge.wayland.input.GestureAction
+import com.alw.workstation.bridge.wayland.input.TouchMode
 import com.alw.workstation.ui.dashboard.DashboardViewModel
 
 @Composable
@@ -73,23 +75,44 @@ fun SessionSurfaceScreen(
     }
 
     // TASK-031: Bi-directional Android ClipboardManager <-> Wayland wl_data_device sync
+    val view = LocalView.current
+    val lifecycleOwner = androidx.lifecycle.compose.LocalLifecycleOwner.current
     val lastSyncedClipboard = remember { arrayOf<String?>(null) }
-    DisposableEffect(context, serverManager) {
-        val cm = context.getSystemService(android.content.Context.CLIPBOARD_SERVICE) as? android.content.ClipboardManager
-        val pushAndroidToWayland = {
-            val text = cm?.primaryClip?.takeIf { it.itemCount > 0 }?.getItemAt(0)?.coerceToText(context)?.toString()
-            if (!text.isNullOrEmpty() && text != lastSyncedClipboard[0]) {
-                lastSyncedClipboard[0] = text
-                serverManager.setHostClipboardText(text)
+    val pushAndroidToWayland = remember(context, serverManager) {
+        {
+            runCatching {
+                val cm = context.getSystemService(android.content.Context.CLIPBOARD_SERVICE) as? android.content.ClipboardManager
+                val text = cm?.primaryClip?.takeIf { it.itemCount > 0 }?.getItemAt(0)?.coerceToText(context)?.toString()
+                if (!text.isNullOrEmpty() && text != lastSyncedClipboard[0]) {
+                    lastSyncedClipboard[0] = text
+                    serverManager.setHostClipboardText(text)
+                }
             }
         }
+    }
+    DisposableEffect(context, serverManager, view, lifecycleOwner) {
+        val cm = context.getSystemService(android.content.Context.CLIPBOARD_SERVICE) as? android.content.ClipboardManager
         val listener = android.content.ClipboardManager.OnPrimaryClipChangedListener {
             pushAndroidToWayland()
         }
+        val focusListener = android.view.ViewTreeObserver.OnWindowFocusChangeListener { focused ->
+            if (focused) {
+                pushAndroidToWayland()
+            }
+        }
+        val lifecycleObserver = androidx.lifecycle.LifecycleEventObserver { _, event ->
+            if (event == androidx.lifecycle.Lifecycle.Event.ON_RESUME) {
+                view.post { pushAndroidToWayland() }
+            }
+        }
         pushAndroidToWayland()
         cm?.addPrimaryClipChangedListener(listener)
+        view.viewTreeObserver.addOnWindowFocusChangeListener(focusListener)
+        lifecycleOwner.lifecycle.addObserver(lifecycleObserver)
         onDispose {
             cm?.removePrimaryClipChangedListener(listener)
+            view.viewTreeObserver.removeOnWindowFocusChangeListener(focusListener)
+            lifecycleOwner.lifecycle.removeObserver(lifecycleObserver)
         }
     }
     androidx.compose.runtime.LaunchedEffect(context, serverManager) {
@@ -98,7 +121,9 @@ fun SessionSurfaceScreen(
             val guestText = serverManager.pollGuestClipboardText()
             if (!guestText.isNullOrEmpty() && guestText != lastSyncedClipboard[0]) {
                 lastSyncedClipboard[0] = guestText
-                cm?.setPrimaryClip(android.content.ClipData.newPlainText("ALW", guestText))
+                runCatching {
+                    cm?.setPrimaryClip(android.content.ClipData.newPlainText("ALW", guestText))
+                }
             }
             kotlinx.coroutines.delay(400)
         }
@@ -165,6 +190,20 @@ fun SessionSurfaceScreen(
         // Render scale presets; the session starts at native 1.0x.
         val renderScales = remember { listOf(0.5f, 0.75f, 0.85f, 1.0f) }
         var renderScaleIndex by remember { mutableIntStateOf(renderScales.lastIndex) }
+        var touchMode by remember { mutableStateOf(inputDispatcher.touchMode) }
+        val context = androidx.compose.ui.platform.LocalContext.current
+
+        androidx.compose.runtime.LaunchedEffect(state.activeProfile?.id) {
+            val gestureFile = java.io.File(
+                context.filesDir,
+                "rootfs/archlinux-default/home/alw/.config/alw/gestures.json"
+            )
+            if (gestureFile.isFile) {
+                val cfg = com.alw.workstation.bridge.wayland.input.GestureConfig.loadFromFile(gestureFile)
+                inputDispatcher.configureGestures(cfg)
+                touchMode = cfg.defaultMode
+            }
+        }
 
         // Collapsible Floating Control Pill Overlay (hosted in Popup to float above SurfaceView)
         Popup(
@@ -208,6 +247,11 @@ fun SessionSurfaceScreen(
                     ctrlLatched = !ctrlLatched
                     // KEY_LEFTCTRL (29) with META_CTRL_ON when latched.
                     serverManager.sendKey(29, ctrlLatched, if (ctrlLatched) 0x1000 else 0)
+                },
+                touchMode = touchMode,
+                onSwitchTouchMode = { mode ->
+                    touchMode = mode
+                    inputDispatcher.touchMode = mode
                 },
                 onDrag = { delta ->
                     val (cx, cy) = clampOffsets(

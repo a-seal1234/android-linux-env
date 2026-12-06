@@ -8,6 +8,7 @@ add_library(
     wayland_presenter.cpp
     wayland_input.cpp
     wayland_protocol.cpp
+    wayland_clipboard_relay.cpp
     wayland_jni.cpp
     audio_bridge.cpp
     pty_bridge.cpp

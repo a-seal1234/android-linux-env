@@ -27,7 +27,7 @@ class ArchProvisioningScriptBuilderTest {
 
         // Step 2: System sync and package ignores
         assertTrue(script.contains("IgnorePkg = linux-aarch64 linux-firmware mkinitcpio"))
-        assertTrue(script.contains("pacman -Syu --noconfirm"))
+        assertTrue(script.contains("pacman -Syyu --noconfirm"))
 
         // Step 3: Core packages
         assertTrue(script.contains("pacman -S --noconfirm --needed"))
@@ -39,7 +39,9 @@ class ArchProvisioningScriptBuilderTest {
         assertTrue(script.contains("kitty"))
         assertTrue(script.contains("base-devel"))
         assertTrue(script.contains("fastfetch"))
-        assertTrue(script.contains("fakeroot-tcp"))
+        assertTrue(script.contains("quickshell"))
+        assertTrue(script.contains("wtype"))
+        assertTrue(script.contains("/etc/alw/ld_fast/libc.so.6"))
 
         // Step 4: User creation & sudoers
         assertTrue(script.contains("useradd -m -s \"/bin/zsh\" -G wheel \"developer\""))

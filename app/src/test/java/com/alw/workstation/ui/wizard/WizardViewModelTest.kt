@@ -143,7 +143,7 @@ class WizardViewModelTest {
         assertEquals("archlinux-default", profile.distro.rootfsId)
         assertEquals("artist", profile.distro.defaultUser)
         assertEquals(2.0f, profile.display.scaleFactor, 0.001f)
-        assertEquals(StackProfile.DriverMode.TURNIP_KGSL, profile.gpu.driverMode)
+        assertEquals(StackProfile.DriverMode.FREEDRENO_KGSL, profile.gpu.driverMode)
         assertEquals(StackProfile.CompositorType.HYPRLAND, profile.compositor.type)
 
         // Safe mode preset profile

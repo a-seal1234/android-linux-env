@@ -1160,6 +1160,23 @@ void WaylandSurfaceServer::setHostClipboard(const std::string& mime, const std::
         m_clipboardBytes = data;
         m_clipboardDirtyForHost = false;
     }
+    {
+        std::lock_guard<std::recursive_mutex> srvLock(m_mutex);
+        broadcastClipboardOfferLocked(-1);
+    }
+    m_clipboardRelay.notifyHostClipboard(mime, data);
+}
+
+void WaylandSurfaceServer::onGuestClipboardData(const std::string& mime, const std::vector<uint8_t>& data) {
+    {
+        std::lock_guard<std::mutex> cbLock(m_clipboardMutex);
+        if (data == m_clipboardBytes) {
+            return;
+        }
+        m_clipboardMime = mime;
+        m_clipboardBytes = data;
+        m_clipboardDirtyForHost = true;
+    }
     std::lock_guard<std::recursive_mutex> srvLock(m_mutex);
     broadcastClipboardOfferLocked(-1);
 }

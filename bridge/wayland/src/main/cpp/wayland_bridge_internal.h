@@ -97,6 +97,8 @@ struct dma_buf_export_sync_file {
 #include <algorithm>
 #include <chrono>
 
+#include "wayland_clipboard_relay.h"
+
 #define TAG "ALW::WaylandBridgeNative"
 #define LOGI(...) __android_log_print(ANDROID_LOG_INFO, TAG, __VA_ARGS__)
 #define LOGW(...) __android_log_print(ANDROID_LOG_WARN, TAG, __VA_ARGS__)
@@ -611,6 +613,7 @@ public:
 
     // TASK-031: Bi-directional clipboard (wl_data_device <-> Android ClipboardManager)
     void setHostClipboard(const std::string& mime, const std::vector<uint8_t>& data);
+    void onGuestClipboardData(const std::string& mime, const std::vector<uint8_t>& data);
     bool pollGuestClipboard(std::string& outMime, std::vector<uint8_t>& outData);
     void broadcastClipboardOfferLocked(int excludeClientFd = -1);
 
@@ -855,4 +858,5 @@ private:
     uint32_t m_nextOfferId{0xFF000000u};
     int m_activeDataSourceClientFd{-1};
     uint32_t m_activeDataSourceId{0};
+    WaylandClipboardRelay m_clipboardRelay;
 };

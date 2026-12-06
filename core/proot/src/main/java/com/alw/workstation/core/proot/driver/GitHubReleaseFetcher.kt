@@ -27,29 +27,29 @@ class GitHubReleaseFetcher(
     private val streamOpener: (String) -> InputStream = { url -> java.net.URL(url).openStream() }
 ) {
     companion object {
-        /** Curated Mesa 25.0+ Turnip KGSL releases supporting Snapdragon 8s Gen 4 (Adreno 825) */
+        /** Curated Mesa 27.0+ Turnip KGSL Linux glibc releases supporting Snapdragon 8s Gen 4 (Adreno 825) */
         val CURATED_RELEASES = listOf(
             DriverRelease(
-                version = "turnip-mesa-25.0.0-adreno825",
-                releaseTag = "v25.0.0-turnip-kgsl",
-                downloadUrl = "https://github.com/android-linux-workstation/turnip-drivers/releases/download/v25.0.0/turnip-mesa-25.0.0-adreno825.tar.xz",
-                archiveName = "turnip-mesa-25.0.0-adreno825.tar.xz",
-                sha256Checksum = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+                version = "turnip-v27.0.0-20261205-r4-a8xx",
+                releaseTag = "v27.0.0-20261205-r4",
+                downloadUrl = "https://github.com/The412Banner/Banners-Turnip/releases/download/v27.0.0-20261205-r4/Turnip-v27.0.0-20261205-r4-A8xx-Linux.zip",
+                archiveName = "Turnip-v27.0.0-20261205-r4-A8xx-Linux.zip",
+                sha256Checksum = "3b6774ff0a17baa7bf31225d77e63491f4f5ede4000d67291bebf0a1f4011f56",
                 supportedGpus = listOf("Adreno 825 (A8xx)", "Snapdragon 8s Gen 4"),
                 apiVersion = "1.4.0",
                 isRecommended = true,
-                notes = "Mesa 25.0.0 Turnip KGSL driver with native Adreno 825 (A8xx) Vulkan 1.4 support."
+                notes = "Banners-Turnip Mesa 27.0.0 KGSL Linux glibc driver with native Adreno 825 (A8xx) Vulkan 1.4 support."
             ),
             DriverRelease(
-                version = "turnip-mesa-25.1.0-devel-adreno825",
-                releaseTag = "v25.1.0-devel",
-                downloadUrl = "https://github.com/android-linux-workstation/turnip-drivers/releases/download/v25.1.0/turnip-mesa-25.1.0-adreno825.tar.gz",
-                archiveName = "turnip-mesa-25.1.0-adreno825.tar.gz",
-                sha256Checksum = "ca978112ca1bbdcafac231b39a23dc4da786eff8147c4e72b9807785afee48bb",
-                supportedGpus = listOf("Adreno 825 (A8xx)"),
+                version = "turnip-v27.0.0-20261205-r4-aio",
+                releaseTag = "v27.0.0-20261205-r4",
+                downloadUrl = "https://github.com/The412Banner/Banners-Turnip/releases/download/v27.0.0-20261205-r4/Turnip-v27.0.0-20261205-r4-Banners-AIO-Linux.zip",
+                archiveName = "Turnip-v27.0.0-20261205-r4-Banners-AIO-Linux.zip",
+                sha256Checksum = "",
+                supportedGpus = listOf("Adreno 7xx/8xx"),
                 apiVersion = "1.4.0",
                 isRecommended = false,
-                notes = "Mesa 25.1.0-devel snapshot with experimental A8xx optimizations."
+                notes = "Banners-Turnip Mesa 27.0.0 AIO Linux glibc build."
             )
         )
     }

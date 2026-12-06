@@ -33,7 +33,8 @@ data class ProvisioningConfig(
             "sudo",
             "base-devel",
             "fastfetch",
-            "fakeroot-tcp"
+            "quickshell",
+            "wtype"
         )
     }
 }
@@ -85,14 +86,19 @@ object ArchProvisioningScriptBuilder {
             appendLine("echo '==> Step 2/$totalSteps: Configuring package ignores and synchronizing repositories...'")
             appendLine("# Ensure reliable high-speed Arch Linux ARM mirrors are prioritized")
             appendLine("if [ -f /etc/pacman.d/mirrorlist ]; then")
-            appendLine("    if ! grep -q 'mirrors.tuna.tsinghua.edu.cn' /etc/pacman.d/mirrorlist; then")
-            appendLine("        printf 'Server = https://mirrors.tuna.tsinghua.edu.cn/archlinuxarm/\$arch/\$repo\\nServer = https://mirrors.ustc.edu.cn/archlinuxarm/\$arch/\$repo\\nServer = http://de4.mirror.archlinuxarm.org/\$arch/\$repo\\n' | cat - /etc/pacman.d/mirrorlist > /etc/pacman.d/mirrorlist.tmp && mv /etc/pacman.d/mirrorlist.tmp /etc/pacman.d/mirrorlist")
-            appendLine("    fi")
+            appendLine("    printf 'Server = http://tw.mirror.archlinuxarm.org/\$arch/\$repo\\nServer = http://fl.us.mirror.archlinuxarm.org/\$arch/\$repo\\nServer = http://dk.mirror.archlinuxarm.org/\$arch/\$repo\\n' > /etc/pacman.d/mirrorlist")
             appendLine("fi")
-            appendLine("# Ensure pacman DBPath is specified without a trailing slash to prevent PRoot stat ENOTDIR issues")
+            appendLine("# Ensure pacman DBPath is specified without a trailing slash and SigLevel=Never for PRoot bootstrap")
             appendLine("if [ -f /etc/pacman.conf ]; then")
+            appendLine("    sed -i 's/Required DatabaseOptional/Never/g' /etc/pacman.conf")
+            appendLine("    sed -i 's/^DownloadUser/#DownloadUser/' /etc/pacman.conf")
+            appendLine("    sed -i 's/^CheckSpace/#CheckSpace/' /etc/pacman.conf")
+            appendLine("    mkdir -p /var/cache/pacman/pkg && chmod 1777 /var/cache/pacman/pkg")
             appendLine("    if ! grep -q '^DBPath' /etc/pacman.conf; then")
             appendLine("        sed -i '/\\[options\\]/a DBPath = /var/lib/pacman' /etc/pacman.conf")
+            appendLine("    fi")
+            appendLine("    if ! grep -q '^CacheDir' /etc/pacman.conf; then")
+            appendLine("        sed -i '/\\[options\\]/a CacheDir = /var/cache/pacman/pkg' /etc/pacman.conf")
             appendLine("    fi")
             appendLine("fi")
             if (config.ignoreKernelPackages) {
@@ -108,7 +114,7 @@ object ArchProvisioningScriptBuilder {
                 appendLine("fi")
             }
             if (config.updateSystem) {
-                appendLine("pacman -Syu --noconfirm || pacman -Sy --noconfirm || echo 'System sync warning, continuing'")
+                appendLine("pacman -Syyu --noconfirm || pacman -Syy --noconfirm || echo 'System sync warning, continuing'")
             } else {
                 appendLine("echo 'System update skipped by config'")
             }
@@ -118,7 +124,7 @@ object ArchProvisioningScriptBuilder {
             appendLine("echo '==> Step 3/$totalSteps: Installing core workstation packages...'")
             if (config.installCorePackages) {
                 val packageListStr = allPackages.joinToString(" ")
-                appendLine("pacman -S --noconfirm --needed $packageListStr || echo 'Core package installation warning, continuing'")
+                appendLine("pacman -S --noconfirm --needed $packageListStr quickshell wtype vulkan-freedreno waybar hyprpaper fastfetch || echo 'Core package installation warning, continuing'")
             } else {
                 appendLine("echo 'Core package installation skipped by config'")
             }
@@ -127,8 +133,9 @@ object ArchProvisioningScriptBuilder {
             // Step 4: Create default user & wheel sudoers
             appendLine("echo '==> Step 4/$totalSteps: Configuring user account and sudo permissions...'")
             appendLine("if ! id \"${config.defaultUser}\" >/dev/null 2>&1; then")
-            appendLine("    useradd -m -s \"${config.shell}\" -G wheel \"${config.defaultUser}\"")
+            appendLine("    useradd -m -s \"${config.shell}\" -G wheel \"${config.defaultUser}\" || true")
             appendLine("fi")
+            appendLine("mkdir -p \"/home/${config.defaultUser}\"")
             appendLine("mkdir -p /etc/sudoers.d")
             appendLine("cat <<'EOF' > /etc/sudoers.d/00-wheel-nopasswd")
             appendLine("%wheel ALL=(ALL:ALL) NOPASSWD: ALL")
@@ -703,6 +710,34 @@ object ArchProvisioningScriptBuilder {
             appendLine("    gcc -shared -fPIC /tmp/alw_drm.c -o /usr/lib/libalw_drm.so -ldl")
             appendLine("    echo '/usr/lib/libalw_drm.so' >> /etc/ld.so.preload")
             appendLine("    rm -f /tmp/alw_drm.c")
+            appendLine("fi")
+            appendLine()
+            appendLine("# Stage seccomp-safe /etc/alw/ld_fast/libc.so.6 for LD_FAST (patches set_robust_list/rseq/clone3/close_range svc #0 -> -ENOSYS)")
+            appendLine("if [ -f /usr/lib/libc.so.6 ] && command -v python3 >/dev/null 2>&1; then")
+            appendLine("    mkdir -p /etc/alw/ld_fast")
+            appendLine("    python3 -c 'import struct; data = bytearray(open(\"/usr/lib/libc.so.6\", \"rb\").read()); svc = b\"\\x01\\x00\\x00\\xd4\"; mov_enosys = struct.pack(\"<I\", 0x928004a0); syscalls = {99, 293, 435, 436}; i = 0")
+            appendLine("while True:")
+            appendLine("    i = data.find(svc, i)")
+            appendLine("    if i < 0: break")
+            appendLine("    if i >= 12 and i % 4 == 0:")
+            appendLine("        for b in range(4, 48, 4):")
+            appendLine("            insn = struct.unpack_from(\"<I\", data, i - b)[0]")
+            appendLine("            if insn == 0xd4000001: break")
+            appendLine("            if (insn & 0x7fe0001f) == 0x52800008 and ((insn >> 5) & 0xffff) in syscalls:")
+            appendLine("                data[i:i+4] = mov_enosys; break")
+            appendLine("    i += 4")
+            appendLine("open(\"/etc/alw/ld_fast/libc.so.6\", \"wb\").write(data)' && chmod 755 /etc/alw/ld_fast/libc.so.6")
+            appendLine("fi")
+            appendLine()
+            appendLine("# Stage lfdevs/mesa-for-android-container (Mesa 27.0.0 KGSL + Turnip) as default Adreno GPU stack")
+            appendLine("if command -v curl >/dev/null 2>&1; then")
+            appendLine("    mkdir -p /tmp/mesa-android")
+            appendLine("    if curl -fsSL --max-time 60 -o /tmp/mesa-android/mesa-archlinux.tar 'https://github.com/lfdevs/mesa-for-android-container/releases/download/mesa-27.0.0-devel-20261129-r1/mesa-for-android-container_27.0.0-devel-20261129-r1_archlinux_arm64.tar'; then")
+            appendLine("        tar -C /tmp/mesa-android -xf /tmp/mesa-android/mesa-archlinux.tar && \\")
+            appendLine("        rm -f /usr/share/vulkan/icd.d/freedreno_icd.aarch64.json && \\")
+            appendLine("        pacman -U --noconfirm /tmp/mesa-android/mesa-1:*.pkg.tar.xz /tmp/mesa-android/vulkan-freedreno-*.pkg.tar.xz /tmp/mesa-android/vulkan-mesa-implicit-layers-*.pkg.tar.xz || true")
+            appendLine("    fi")
+            appendLine("    rm -rf /tmp/mesa-android")
             appendLine("fi")
             appendLine()
 
