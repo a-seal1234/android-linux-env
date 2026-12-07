@@ -9,7 +9,7 @@
 **Dev framework:** v0.2
 **Write scope (Allowed Files):** see section 6.
 **Risk:** Medium-High (HyperOS gralloc quirks, fence/tearing behaviour, guest Mesa allocation paths)
-**Status:** **In Progress** — drafted 2026-12-07 after the code audit; claimed and Phase 1–2 implemented the same day (LD_FAST AHB client hooks, pool protocol v2, EGLImage-from-pooled-AHB path, PROOT shim widening; `./gradlew test assembleDebug` green, 598 tests). On-device verification revealed the guest compositor allocates frame BOs through the real kernel KGSL/DRM nodes, which the VFS hooks never see — pooling the live session's frames needs a KGSL-alloc spike (scope decision recorded on the board). Evidence: [phase-2-on-device-verification.md](evidence/phase-2-on-device-verification.md).
+**Status:** **Deferred — parked on hold until [TASK-050](../TASK-050/TASK.md) (LD_FAST Terminal & App Compatibility Polish) is done** (parked 2026-12-07). Drafted 2026-12-07 after the code audit; claimed and Phase 1–2 implemented the same day (LD_FAST AHB client hooks, pool protocol v2, EGLImage-from-pooled-AHB path, PROOT shim widening; `./gradlew test assembleDebug` green, 598 tests). On-device verification revealed the guest compositor allocates frame BOs through the real kernel KGSL/DRM nodes, which the VFS hooks never see — pooling the live session's frames needs a KGSL spike. **The Freedreno KGSL zero-copy spike stays inside this task** (no separate task created); the two next-step candidate paths are recorded in §2.4. Evidence: [phase-2-on-device-verification.md](evidence/phase-2-on-device-verification.md).
 **Depends on:** TASK-024 (virtual DRM node + DMA-BUF pipeline), TASK-029 (zero-copy import probes + explicit sync), TASK-035 (Freedreno KGSL default, `FD_MESA_DEBUG=sysmem,noubwc`), TASK-041 (LD_FAST backend + inverted gralloc AHB pool / `ASurfaceControl` direct scanout).
 
 **Verification target:** Xiaomi Pad 8 (Snapdragon 8s Gen 4 / Adreno 825, HyperOS, non-root), live Hyprland session with `DriverMode.FREEDRENO_KGSL`, both `PROOT` and `LD_FAST` backends.
@@ -62,6 +62,37 @@ scaled/letterboxed geometry — eliminating the remaining CPU `mmap` +
 2. **Allocation-path miss:** any allocator that uses `DMA_BUF` ioctl directly, `memfd` + PRIME export, or a pre-allocated pool (double/triple buffering slots created once at startup) rather than per-frame `CREATE_DUMB`/`DMA_HEAP` calls.
 3. **Stride/geometry mismatch:** pooled scanout is 1:1 only; any render-scale ≠ 1.0 or aspect letterbox forces the EGL/GL path, which today re-uploads via CPU because the EGLImage-from-fd path is unavailable and `createFromHandle` is rejected.
 4. **Fence gaps:** `ASurfaceTransaction` gives no release fence back to the guest, so a pooled buffer can be overwritten by the guest GPU while SurfaceFlinger still scans it out (tearing risk once coverage grows).
+
+### 2.4 Parked: next-step candidate paths for pooling real KGSL frames
+
+Phase 2 verification (evidence §3–§4) proved the live `FREEDRENO_KGSL` session allocates every
+frame BO through the **real** kernel KGSL/DRM allocator (`/dev/dri/renderD128` real,
+`/dev/dma_heap/system` SELinux-denied), outside the VFS-hooked paths — so the inverted-gralloc
+pool never sees them. Host-side import of those kernel dma-bufs is platform-blocked
+(`EGL_EXT_image_dma_buf_import` unadvertised; `AHardwareBuffer_createFromHandle` rc=-1/-22,
+TASK-029/035 evidence). When this task resumes after TASK-050, the KGSL zero-copy spike —
+which stays inside this task — picks between two candidate paths:
+
+1. **Candidate A — `VK_EXT_external_memory_dma_buf` host import (host-side Vulkan path).**
+   Import the guest kernel KGSL dma-buf fd directly into a host-side Vulkan device
+   (`VK_EXT_external_memory_dma_buf` external-image import of `fd` + stride/modifier into
+   `VkImage`) and present it from the host presenter, bypassing the Android EGL
+   `EGL_EXT_image_dma_buf_import` gap entirely. No guest-side hook changes; kernel KGSL fds
+   are foreign to host gralloc, so importability (`vkGetPhysicalDeviceExternalImageFormatProperties`
+   / `VK_ERROR_INVALID_EXTERNAL_HANDLE` behaviour) must be probed first — this is the
+   lower-risk, host-only candidate.
+2. **Candidate B — `IOCTL_KGSL_GPUOBJ_IMPORT` from the pooled AHB (guest KGSL-alloc hook
+   spike).** Hook the KGSL memory-alloc ioctls on `/dev/kgsl-3d0` in the LD_FAST preload,
+   substitute a pooled host `AHardwareBuffer` dma-buf for the kernel allocation, and import
+   it back into the guest KGSL UMD via `IOCTL_KGSL_GPUOBJ_IMPORT` so the freedreno driver
+   keeps treating the fd as a KGSL object (KGSL mmap / `gpuobj` prefix semantics follow the
+   imported handle). Covers every guest allocation path (the original "KGSL-alloc spike" the
+   Phase 2 verification pointed at) but breaks-and-repairs the guest driver's KGSL-object
+   assumption — highest coverage, highest risk.
+
+Decision inputs parked with the task: the Phase 0 allocation audit (per-frame ioctl histogram
+at 1.0×/0.75×) is still unmeasured; both candidates keep the mmap + `glTexSubImage2D`
+fallback and the `ALW_AHB_POOL=0` kill switch as the shipped default until the spike lands.
 
 ## 3. Proposed design
 
@@ -149,3 +180,10 @@ Out of scope: guest Mesa/freedreno source (prebuilt `lfdevs/mesa-for-android-con
 
 - **2026-12-07** — Drafted from the code audit of the TASK-024/029/035/041 presentation
   implementation (§2). Registered on the board as **Ready**.
+- **2026-12-07 (parked)** — Claimed same day; Phase 1–2 implemented and verified on-device;
+  pooling of real-session frames blocked by the KGSL allocation-path finding (§2.4 evidence).
+  Status moved **Ready/In Progress → Deferred**: parked on hold until
+  [TASK-050](../TASK-050/TASK.md) (LD_FAST Terminal & App Compatibility Polish, P0) is done.
+  The Freedreno KGSL zero-copy spike is **not** split into a separate task — the two
+  next-step candidate paths (**A:** `VK_EXT_external_memory_dma_buf` host import;
+  **B:** `IOCTL_KGSL_GPUOBJ_IMPORT` from pooled AHB) are recorded in §2.4.
