@@ -984,6 +984,13 @@ fi
      * A Firefox `SIGSYS` (content sandbox) or `SIGBUS` (`/dev/shm` / memfd) must only
      * kill Firefox. The sandbox is disabled for Firefox alone (never globally) and
      * the Wayland backend is pinned so Ozone picks the nested compositor socket.
+     *
+     * TASK-048: VA-API hardware decode wiring (scoped to Firefox only). Exports
+     * MOZ_DRM_DEVICE=/dev/kgsl-3d0 (when TERMUX_VA_BRIDGE=1 or when the KGSL node
+     * exists) and appends libtva_drm_shim_wayland.so to LD_PRELOAD (preserving the
+     * inherited libvfs_preload.so FIRST) so Firefox's libdrm path on /dev/kgsl-3d0
+     * works under LD_FAST and about:support reports Hardware Decoding = Supported.
+     * The libtva_drm_shim_wayland.so interposer is NOT added globally to Hyprland.
      */
     const val FIREFOX_SHIM = """#!/bin/bash
 # ALW Firefox runtime wrapper (TASK-036): guest-only sandbox/shm hardening.
@@ -991,6 +998,36 @@ export MOZ_DISABLE_CONTENT_SANDBOX=1
 export MOZ_ENABLE_WAYLAND=1
 export MOZ_WAYLAND_USE_EGL=1
 export MOZ_X11_EGL=1
+
+# TASK-048: VA-API hardware decode wiring (scoped to Firefox only).
+# Export MOZ_DRM_DEVICE=/dev/kgsl-3d0 so Firefox's DRM/glxtest path targets the
+# Adreno 825 KGSL node; about:support then reports Hardware Decoding = Supported.
+if [ "${'$'}{TERMUX_VA_BRIDGE:-0}" = "1" ] || [ -e /dev/kgsl-3d0 ]; then
+    export MOZ_DRM_DEVICE=/dev/kgsl-3d0
+fi
+
+# Append the termuxva libdrm interposer to LD_PRELOAD, preserving the inherited
+# libvfs_preload.so FIRST. Use the host rootfs path when ALW_LD_FAST_ROOT is set,
+# falling back to the guest path; only append when the file exists and is not
+# already present in LD_PRELOAD (idempotent re-export).
+SHIM=""
+if [ -n "${'$'}ALW_LD_FAST_ROOT" ]; then
+    SHIM="${'$'}{ALW_LD_FAST_ROOT}/usr/lib/libtva_drm_shim_wayland.so"
+else
+    SHIM="/usr/lib/libtva_drm_shim_wayland.so"
+fi
+if [ -f "${'$'}SHIM" ]; then
+    case "${'$'}{LD_PRELOAD:-}:" in
+        *:"${'$'}SHIM":*) ;;
+        *)
+            if [ -n "${'$'}LD_PRELOAD" ]; then
+                export LD_PRELOAD="${'$'}LD_PRELOAD:${'$'}SHIM"
+            else
+                export LD_PRELOAD="${'$'}SHIM"
+            fi
+            ;;
+    esac
+fi
 
 BIN=""
 for candidate in /usr/lib/firefox/firefox /usr/bin/firefox-bin /usr/lib/firefox-developers/firefox; do

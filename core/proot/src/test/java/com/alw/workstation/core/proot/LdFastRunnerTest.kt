@@ -59,4 +59,78 @@ class LdFastRunnerTest {
         val parsed = StackProfile.fromJson(ldFastJson)
         assertEquals(StackProfile.ExecutionBackend.LD_FAST, parsed.executionBackend)
     }
+
+    @Test
+    fun termuxVaCodecBridgeEnvExportedForLdFastKgsl() {
+        // TASK-048: the LD_FAST runner must carry the termux-va variables for
+        // LD_FAST + FREEDRENO_KGSL sessions (guest Mesa tva ↔ host daemon).
+        val filesDir = tempFolder.newFolder("files")
+        val nativeLibDir = tempFolder.newFolder("nativeLibs")
+        val dirs = RuntimeDirectories(filesDir = filesDir, nativeLibDir = nativeLibDir.absolutePath)
+        val profile = StackProfile.defaultArchXiaomiPad8().copy(
+            executionBackend = StackProfile.ExecutionBackend.LD_FAST
+        )
+        val rootfsDir = dirs.getRootfsDir(profile.distro.rootfsId).apply { mkdirs() }
+        val sessionRuntimeDir = File(dirs.fakefsBaseDir, "tmp/rt")
+
+        val runner = LdFastRunner(dirs = dirs, kgslNodeChecker = { true })
+        val cmd = runner.buildLaunchCommand(profile, sessionRuntimeDir)
+
+        assertEquals("termuxva", cmd.environment["LIBVA_DRIVER_NAME"])
+        assertEquals("1", cmd.environment["TERMUX_VA_BRIDGE"])
+        assertEquals("kgsl", cmd.environment["TERMUX_VA_GPU_BACKEND"])
+        assertEquals("/tmp/termux-va/termux-va.sock", cmd.environment["TERMUX_VA_SOCKET"])
+        assertEquals("/dev/kgsl-3d0", cmd.environment["MOZ_DRM_DEVICE"])
+    }
+
+    @Test
+    fun tvaShimAppendedToLdPreloadStrictlyAfterVfsPreloadWhenPresent() {
+        // TASK-048: the libtva_drm_shim_wayland.so interposer must be appended to
+        // the global LD_PRELOAD for every LD_FAST guest app, STRICTLY AFTER
+        // libvfs_preload.so (which must stay FIRST), exactly once.
+        val filesDir = tempFolder.newFolder("files")
+        val nativeLibDir = tempFolder.newFolder("nativeLibs")
+        val dirs = RuntimeDirectories(filesDir = filesDir, nativeLibDir = nativeLibDir.absolutePath)
+        val profile = StackProfile.defaultArchXiaomiPad8().copy(
+            executionBackend = StackProfile.ExecutionBackend.LD_FAST
+        )
+        val rootfsDir = dirs.getRootfsDir(profile.distro.rootfsId).apply { mkdirs() }
+        File(rootfsDir, "usr/lib/libtva_drm_shim_wayland.so").apply {
+            parentFile.mkdirs()
+            writeText("stub")
+        }
+        val sessionRuntimeDir = File(dirs.fakefsBaseDir, "tmp/rt")
+
+        val runner = LdFastRunner(dirs = dirs, kgslNodeChecker = { true })
+        val cmd = runner.buildLaunchCommand(profile, sessionRuntimeDir)
+
+        val preload = (cmd.environment["LD_PRELOAD"] ?: "").split(":").filter { it.isNotBlank() }
+        val vfsIndex = preload.indexOfFirst { it.contains("libvfs_preload.so") }
+        val shimIndex = preload.indexOfFirst { it.endsWith("libtva_drm_shim_wayland.so") }
+        assertTrue("libvfs_preload.so must be present in LD_PRELOAD", vfsIndex >= 0)
+        assertEquals("libtva_drm_shim_wayland.so must be appended exactly once", 1,
+            preload.count { it.endsWith("libtva_drm_shim_wayland.so") })
+        assertTrue("shim must come strictly after libvfs_preload.so", shimIndex > vfsIndex)
+    }
+
+    @Test
+    fun tvaShimNotAppendedToLdPreloadWhenFileMissing() {
+        // The shim must only be preloaded when libtva_drm_shim_wayland.so exists
+        // on disk; LD_FAST apps must still launch without it.
+        val filesDir = tempFolder.newFolder("files")
+        val nativeLibDir = tempFolder.newFolder("nativeLibs")
+        val dirs = RuntimeDirectories(filesDir = filesDir, nativeLibDir = nativeLibDir.absolutePath)
+        val profile = StackProfile.defaultArchXiaomiPad8().copy(
+            executionBackend = StackProfile.ExecutionBackend.LD_FAST
+        )
+        dirs.getRootfsDir(profile.distro.rootfsId).apply { mkdirs() }
+        val sessionRuntimeDir = File(dirs.fakefsBaseDir, "tmp/rt")
+
+        val runner = LdFastRunner(dirs = dirs, kgslNodeChecker = { true })
+        val cmd = runner.buildLaunchCommand(profile, sessionRuntimeDir)
+
+        val preload = cmd.environment["LD_PRELOAD"] ?: ""
+        assertTrue(preload.contains("libvfs_preload.so"))
+        assertFalse(preload.contains("libtva_drm_shim_wayland.so"))
+    }
 }

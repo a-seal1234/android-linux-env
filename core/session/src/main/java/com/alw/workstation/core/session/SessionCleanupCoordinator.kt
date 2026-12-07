@@ -25,7 +25,8 @@ class SessionCleanupCoordinator(
     private val gracePeriodMs: Long = 1200L,
     private val myPid: Int = Process.myPid(),
     private val myUid: Int = Process.myUid(),
-    private val isPidAlive: (Int) -> Boolean = GuestProcessReaper::isPidAlive
+    private val isPidAlive: (Int) -> Boolean = GuestProcessReaper::isPidAlive,
+    private val termuxVaDaemonManager: TermuxVaDaemonManager? = null
 ) {
 
     /** Runtime artifacts that must never survive a hard cleanup. */
@@ -100,6 +101,10 @@ class SessionCleanupCoordinator(
             } catch (_: Throwable) {
             }
         }
+
+        // TASK-048: terminate the termux-va daemon + purge its socket so no
+        // AMediaCodec instance or stale termux-va.sock survives a hard cleanup.
+        termuxVaDaemonManager?.stop()
 
         return CleanupReport(
             terminatedPids = terminated,

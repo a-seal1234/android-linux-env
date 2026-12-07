@@ -42,7 +42,9 @@ import com.alw.workstation.core.proot.shizuku.ShizukuCompanionManager
 import com.alw.workstation.core.session.CompositorOrchestrator
 import com.alw.workstation.core.session.ProfileRepository
 import com.alw.workstation.core.session.SessionController
+import com.alw.workstation.core.session.SessionCleanupCoordinator
 import com.alw.workstation.core.session.SessionState
+import com.alw.workstation.core.session.TermuxVaDaemonManager
 import com.alw.workstation.service.WorkstationService
 import com.alw.workstation.service.AccessibilityHealer
 import com.alw.workstation.ui.configurator.StackConfiguratorScreen
@@ -81,6 +83,7 @@ class MainActivity : ComponentActivity() {
     private lateinit var releaseFetcher: GitHubReleaseFetcher
     private lateinit var profileRepository: ProfileRepository
     private lateinit var sessionController: SessionController
+    private lateinit var termuxVaDaemonManager: TermuxVaDaemonManager
     private lateinit var prootRunner: ProotRunner
     private lateinit var processManager: ProotProcessManager
     private lateinit var provisioner: ArchProvisioner
@@ -114,13 +117,23 @@ class MainActivity : ComponentActivity() {
         )
         dirs.ensureDirectoriesExist()
 
+        // TASK-048: termux-va AMediaCodec daemon lifecycle (LD_FAST + FREEDRENO_KGSL).
+        // The daemon binary is packaged from lfdevs/termux-va as
+        // nativeLibraryDir/lib_termux_va.so (same pattern as lib_proot.so / lib_ld_fast.so);
+        // its socket directory lives inside files/fakefs/tmp/termux-va so the guest
+        // maps it to /tmp/termux-va/termux-va.sock via MOUNT_REWRITE.
+        termuxVaDaemonManager = TermuxVaDaemonManager(
+            daemonBinaryPath = File(dirs.nativeLibDir, "lib_termux_va.so").absolutePath,
+            socketDir = File(dirs.fakefsBaseDir, "tmp/termux-va")
+        )
+
         rootfsManager = RootfsManager(dirs)
         android.util.Log.i("ALW_CHECK", "hasAnyRootfs = ${rootfsManager.hasAnyRootfs()}, rootfsBaseDir = ${dirs.rootfsBaseDir.absolutePath}, listFiles = ${dirs.rootfsBaseDir.listFiles()?.map { it.name }}")
         rootfsExtractor = RootfsExtractor(dirs)
         releaseFetcher = GitHubReleaseFetcher()
         driverManager = TurnipDriverManager(dirs, releaseFetcher)
         profileRepository = ProfileRepository(filesDir)
-        sessionController = SessionController(profileRepository)
+        sessionController = SessionController(profileRepository, termuxVaDaemonManager)
 
         val fakeFsManager = com.alw.workstation.core.proot.fakefs.FakeFsManager(
             dirs = dirs,
@@ -180,6 +193,7 @@ class MainActivity : ComponentActivity() {
             appContext = applicationContext,
             sessionWindowProvider = { window },
             guestProcessReaper = com.alw.workstation.core.session.GuestProcessReaper(),
+            sessionCleanupCoordinator = SessionCleanupCoordinator(termuxVaDaemonManager = termuxVaDaemonManager),
             appSpawnHandler = prootAppLauncher
         )
 

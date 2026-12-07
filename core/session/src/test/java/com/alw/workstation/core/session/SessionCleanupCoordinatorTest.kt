@@ -218,4 +218,32 @@ class SessionCleanupCoordinatorTest {
         assertTrue(report.terminatedPids.isEmpty())
         assertTrue(report.purgedArtifacts.isEmpty())
     }
+
+    @Test
+    fun closeAllSessionsStopsTermuxVaDaemonAndPurgesSocket() {
+        // TASK-048 AC-05: no leaked AMediaCodec instance or stale termux-va.sock
+        // must survive closeAllSessions().
+        val socketDir = tempFolder.newFolder("termux-va")
+        val socket = File(socketDir, TermuxVaDaemonManager.SOCKET_NAME)
+        socket.createNewFile()
+        val manager = TermuxVaDaemonManager(
+            daemonBinaryPath = "/nativeLibs/lib_termux_va.so",
+            socketDir = socketDir,
+            processStarter = { _, _ -> FakeProcess() },
+            socketPoller = { _, _ -> true }
+        )
+        manager.start()
+        assertTrue(manager.isRunning)
+
+        val coordinator = SessionCleanupCoordinator(
+            signalSender = { _, _ -> },
+            processLister = { emptyList() },
+            sleeper = {},
+            termuxVaDaemonManager = manager
+        )
+        val report = coordinator.closeAllSessions(emptyList())
+
+        assertFalse("daemon must be terminated", manager.isRunning)
+        assertFalse("socket must be purged", socket.exists())
+    }
 }

@@ -210,4 +210,36 @@ class EnvironmentGeneratorTest {
         assertEquals("1", env["BOX64_LOG"])
         assertEquals("1", env["BOX64_NOBANNER"])
     }
+
+    @Test
+    fun testTermuxVaCodecBridgeEnvForLdFastKgsl() {
+        // TASK-048: LD_FAST + FREEDRENO_KGSL sessions export the termux-va
+        // variables so the guest Mesa tva megadriver reaches the host daemon.
+        val base = StackProfile.defaultArchXiaomiPad8()
+        val profile = base.copy(
+            executionBackend = StackProfile.ExecutionBackend.LD_FAST
+        )
+        val env = EnvironmentGenerator.generateEnvironment(profile, File("/tmp/runtime-tva"))
+
+        assertEquals("termuxva", env["LIBVA_DRIVER_NAME"])
+        assertEquals("1", env["TERMUX_VA_BRIDGE"])
+        assertEquals("kgsl", env["TERMUX_VA_GPU_BACKEND"])
+        assertEquals("/tmp/termux-va/termux-va.sock", env["TERMUX_VA_SOCKET"])
+        // TASK-048: browser DRM path pinned to the Adreno KGSL node.
+        assertEquals("/dev/kgsl-3d0", env["MOZ_DRM_DEVICE"])
+    }
+
+    @Test
+    fun testTermuxVaEnvAbsentForProotBackend() {
+        // The codec bridge is LD_FAST-only; the default PROOT profile must not
+        // carry the termux-va variables (zero regression on the shipped default).
+        val env = EnvironmentGenerator.generateEnvironment(
+            StackProfile.defaultArchXiaomiPad8(), File("/tmp/runtime-proot")
+        )
+        assertNull(env["LIBVA_DRIVER_NAME"])
+        assertNull(env["TERMUX_VA_BRIDGE"])
+        assertNull(env["TERMUX_VA_GPU_BACKEND"])
+        assertNull(env["TERMUX_VA_SOCKET"])
+        assertNull(env["MOZ_DRM_DEVICE"])
+    }
 }

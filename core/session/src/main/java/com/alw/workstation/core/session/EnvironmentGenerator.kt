@@ -133,6 +133,26 @@ object EnvironmentGenerator {
             }
         }
 
+        // 5c. Hardware video codec bridge (TASK-048): LD_FAST + FREEDRENO_KGSL.
+        //
+        // The guest Mesa `termuxva` VA-API megadriver is real: `libgallium` bundles
+        // `src/gallium/frontends/va/tva_*` inside `libgallium-*.so`, so
+        // `LIBVA_DRIVER_NAME=termuxva` selects a complete VA driver backed by the
+        // freedreno/KGSL stack. It reaches the host `AMediaCodec` daemon (packaged
+        // as `nativeLibraryDir/lib_termux_va.so`) over the DMD v3 wire protocol;
+        // the socket maps to `<fakefs>/tmp/termux-va/termux-va.sock` via MOUNT_REWRITE.
+        if (profile.executionBackend == StackProfile.ExecutionBackend.LD_FAST &&
+            profile.gpu.driverMode == StackProfile.DriverMode.FREEDRENO_KGSL
+        ) {
+            env["LIBVA_DRIVER_NAME"] = "termuxva"
+            env["TERMUX_VA_BRIDGE"] = "1"
+            env["TERMUX_VA_GPU_BACKEND"] = "kgsl"
+            env["TERMUX_VA_SOCKET"] = "/tmp/termux-va/termux-va.sock"
+            // TASK-048: point browser DRM/glxtest paths at the Adreno 825 KGSL node
+            // so Firefox's about:support reports Hardware Decoding = Supported.
+            env["MOZ_DRM_DEVICE"] = "/dev/kgsl-3d0"
+        }
+
         // Custom mesa loader override if explicitly specified. The freedreno driver mode
         // owns the loader name, so a leftover "zink" in the profile cannot pull guest
         // GL back onto the Vulkan path.

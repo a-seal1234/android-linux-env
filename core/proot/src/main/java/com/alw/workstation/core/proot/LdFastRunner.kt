@@ -105,6 +105,21 @@ class LdFastRunner(
             EnvironmentGenerator.generateEnvironment(profile, sessionRuntimeDir).toMutableMap()
         }
 
+        // TASK-048: hardware codec bridge env for LD_FAST + FREEDRENO_KGSL sessions.
+        // (Idempotent with EnvironmentGenerator's export; guarantees the LD_FAST
+        // runner always carries the termux-va variables even when the profile's
+        // backend/driver combination is not yet persisted.)
+        if (profile.executionBackend == StackProfile.ExecutionBackend.LD_FAST &&
+            profile.gpu.driverMode == StackProfile.DriverMode.FREEDRENO_KGSL
+        ) {
+            env["LIBVA_DRIVER_NAME"] = "termuxva"
+            env["TERMUX_VA_BRIDGE"] = "1"
+            env["TERMUX_VA_GPU_BACKEND"] = "kgsl"
+            env["TERMUX_VA_SOCKET"] = "/tmp/termux-va/termux-va.sock"
+            // Firefox/Chromium DRM path: point glxtest/DRM at the Adreno KGSL node.
+            env["MOZ_DRM_DEVICE"] = "/dev/kgsl-3d0"
+        }
+
         // Apply non-sandbox contributors (core pinning, ANGLE bundle)
         val sortedContributors = contributors.sortedBy { it.priority }
         for (contributor in sortedContributors) {
@@ -168,6 +183,25 @@ class LdFastRunner(
             ?.filter { it.isNotBlank() && !it.contains("libnosandbox.so") && !it.contains("libvfs_preload.so") }
             ?: emptyList()
         env["LD_PRELOAD"] = (listOf(preloadHostPath) + existingPreload).joinToString(":")
+
+        // TASK-048: global termuxva libdrm/Wayland interposer for all LD_FAST guest
+        // apps (ffmpeg, mpv, kdenlive, firefox, obs, vlc). Appended STRICTLY AFTER
+        // libvfs_preload.so (which must stay FIRST) and only when the shim exists
+        // on disk, so apps inherit HW VA-API decode+encode without manual LD_PRELOAD.
+        // RiceShimGenerator's FIREFOX_SHIM guard keeps the shim from being
+        // duplicated when the Firefox wrapper re-exports LD_PRELOAD.
+        if (profile.executionBackend == StackProfile.ExecutionBackend.LD_FAST &&
+            profile.gpu.driverMode == StackProfile.DriverMode.FREEDRENO_KGSL
+        ) {
+            val tvaShimHostPath = File(rootfsDir, "usr/lib/libtva_drm_shim_wayland.so").absolutePath
+            val currentPreload = env["LD_PRELOAD"]
+                ?.split(":")
+                ?.filter { it.isNotBlank() }
+                ?: emptyList()
+            if (File(tvaShimHostPath).isFile && !currentPreload.contains(tvaShimHostPath)) {
+                env["LD_PRELOAD"] = (currentPreload + tvaShimHostPath).joinToString(":")
+            }
+        }
 
         // Configure ld_fast runtime variables
         env["ALW_LD_FAST_ROOT"] = rootfsDir.absolutePath
