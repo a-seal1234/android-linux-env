@@ -595,6 +595,72 @@ bool WaylandSurfaceServer::presentDmabufZeroCopy(const DmabufBuffer& buffer, con
     return true;
 }
 
+    // TASK-049: zero-copy presentation of a POOLED host AHardwareBuffer via
+    // EGLImage sampling. Used when direct scanout is unavailable or the guest
+    // geometry differs from the output size (render scale / letterbox), where
+    // the legacy path would mmap + glTexSubImage2D the whole frame (2-7 ms).
+    // The AHB is host-allocated (gralloc trusts its own buffers), so unlike
+    // presentDmabufZeroCopy() there is no createFromHandle rejection risk.
+    // The quad fragment shader swizzles .bgr, so only BGRA_8888 (format 5)
+    // AHBs — the pool's preferred format — can be sampled correctly here.
+bool WaylandSurfaceServer::presentPooledAhbViaGl(AHardwareBuffer* ahb,
+                                                 uint32_t width, uint32_t height) {
+    if (!m_glReady || ahb == nullptr || width == 0 || height == 0) return false;
+    DmabufImportProbe& probe = dmabufImportProbe();
+    if (probe.getNativeClientBuffer == nullptr || probe.createImage == nullptr ||
+        probe.destroyImage == nullptr || probe.imageTargetTexture == nullptr) {
+        return false;
+    }
+    AHardwareBuffer_Desc actual{};
+    AHardwareBuffer_describe(ahb, &actual);
+    // HAL format 5 = AHARDWAREBUFFER_FORMAT_B8G8R8A8_UNORM (the NDK header in
+    // use does not declare the enum name; the pool server allocates format 5
+    // with an RGBA_8888 fallback for the same reason).
+    if (actual.format != 5) return false;
+
+    EGLClientBuffer clientBuffer = probe.getNativeClientBuffer(ahb);
+    if (clientBuffer == nullptr) return false;
+    static const EGLint attrs[] = { EGL_IMAGE_PRESERVED_KHR, EGL_TRUE, EGL_NONE };
+    const EGLImageKHR image = probe.createImage(
+        m_eglDisplay, EGL_NO_CONTEXT, EGL_NATIVE_BUFFER_ANDROID, clientBuffer, attrs);
+    if (image == EGL_NO_IMAGE_KHR) {
+        static int s_pooledImageFailLog = 0;
+        if (++s_pooledImageFailLog <= 3)
+            LOGW("ahb-gl: eglCreateImageKHR(native_buffer) failed (0x%x); using mmap",
+                 eglGetError());
+        return false;
+    }
+    if (!eglMakeCurrent(m_eglDisplay, m_eglSurface, m_eglSurface, m_eglContext)) {
+        probe.destroyImage(m_eglDisplay, image);
+        return false;
+    }
+
+    GLuint texture = 0;
+    glGenTextures(1, &texture);
+    glBindTexture(GL_TEXTURE_2D, texture);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    probe.imageTargetTexture(GL_TEXTURE_2D, image);
+
+    const bool presented = presentImportedTexture(texture, width, height);
+
+    glDeleteTextures(1, &texture);
+    probe.destroyImage(m_eglDisplay, image);
+    if (!presented) return false;
+
+    m_zeroCopyFrames.fetch_add(1, std::memory_order_relaxed);
+    m_blitCounter.fetch_add(1, std::memory_order_relaxed);
+    static int s_pooledGlFrameLog = 0;
+    if (++s_pooledGlFrameLog % 60 == 1) {
+        LOGI("ahb-gl: path=ahb-eglimage zero-copy frame (%ux%u, total %llu)",
+             width, height,
+             static_cast<unsigned long long>(m_zeroCopyFrames.load()));
+    }
+    return true;
+}
+
 int WaylandSurfaceServer::scaledWidth() const {
     return std::max(2, align2(static_cast<int>(m_width * m_renderScale.load())));
 }
@@ -1097,18 +1163,35 @@ bool WaylandSurfaceServer::importAndRenderDmabuf(const std::shared_ptr<DmabufBuf
     // AHardwareBuffer* with vendor Gralloc metadata — present it directly
     // via ASurfaceControl (zero EGL blit, zero mmap).
     if (AHardwareBuffer* pooledAhb = lookupAhbByFd(plane.fd)) {
-        int acquireFence = -1;
-        struct dma_buf_export_sync_file_compat {
-            uint32_t flags;
-            int32_t fd;
-        } syncReq = { 1u /* DMA_BUF_SYNC_READ */, -1 };
-        if (ioctl(plane.fd, _IOWR('b', 2, struct dma_buf_export_sync_file_compat), &syncReq) == 0 && syncReq.fd >= 0) {
-            acquireFence = syncReq.fd;
+        // TASK-049: direct scanout is 1:1 geometry only. When the guest frame
+        // differs from the output size (render scale / letterbox) or the
+        // SurfaceControl is unavailable, sample the SAME pooled AHB as an
+        // EGLImage on the Adreno quad pipeline — still zero CPU copies.
+        const bool geometryMatches =
+            m_width > 0 && static_cast<uint32_t>(m_width) == buffer->width &&
+            static_cast<uint32_t>(m_height) == buffer->height;
+        if (geometryMatches) {
+            int acquireFence = -1;
+            struct dma_buf_export_sync_file_compat {
+                uint32_t flags;
+                int32_t fd;
+            } syncReq = { 1u /* DMA_BUF_SYNC_READ */, -1 };
+            if (ioctl(plane.fd, _IOWR('b', 2, struct dma_buf_export_sync_file_compat), &syncReq) == 0 && syncReq.fd >= 0) {
+                acquireFence = syncReq.fd;
+            }
+            if (presentAhbDirectScanout(pooledAhb, buffer->width, buffer->height, acquireFence)) {
+                return true;
+            }
+            if (acquireFence >= 0) close(acquireFence);
         }
-        if (presentAhbDirectScanout(pooledAhb, buffer->width, buffer->height, acquireFence)) {
-            return true;
+        if (m_glReady) {
+            // Same implicit-sync rule as every other path: never sample a
+            // plane the guest GPU may still be writing.
+            waitOnDmabufImplicitSync(plane.fd);
+            if (presentPooledAhbViaGl(pooledAhb, buffer->width, buffer->height)) {
+                return true;
+            }
         }
-        if (acquireFence >= 0) close(acquireFence);
     }
 
     // Implicit sync: never mmap/read a plane the guest's GPU may still be writing.
@@ -1404,6 +1487,14 @@ AHardwareBuffer* WaylandSurfaceServer::lookupAhbByFd(int fd) {
 
 void WaylandSurfaceServer::startAhbPoolServer() {
     if (m_socketDir.empty()) return;
+    // TASK-049 kill switch: ALW_AHB_POOL=0 restores the pre-pool behaviour
+    // (no server; every guest frame takes the legacy mmap + glTexSubImage2D
+    // path). Mirrored on the guest side in ld_fast vfs_dri.c.
+    const char* ahbPoolEnv = getenv("ALW_AHB_POOL");
+    if (ahbPoolEnv != nullptr && ahbPoolEnv[0] == '0') {
+        LOGI("AHB pool: disabled via ALW_AHB_POOL=0");
+        return;
+    }
     m_ahbSocketPath = m_socketDir + "/alw-ahb.sock";
     unlink(m_ahbSocketPath.c_str());
     m_ahbServerFd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
@@ -1461,6 +1552,28 @@ void WaylandSurfaceServer::ahbPoolLoop() {
 
         AhbAllocReq req{};
         ssize_t n = recv(client, &req, sizeof(req), MSG_WAITALL);
+        // TASK-049 protocol v2: flags == 2 is a guest RELEASE (width carries
+        // the slotId). Free the pooled AHardwareBuffer immediately instead of
+        // waiting for an LRU eviction, so a buffer the guest still renders
+        // into is never recycled underneath it (tearing guard).
+        if (n == sizeof(req) && req.flags == 2u && req.width > 0u) {
+            AhbAllocResp resp{};
+            resp.status = 0;
+            {
+                std::lock_guard<std::mutex> lock(m_ahbMutex);
+                for (auto it = m_ahbByInode.begin(); it != m_ahbByInode.end(); ++it) {
+                    if (it->second.slotId == req.width) {
+                        if (it->second.ahb != nullptr) AHardwareBuffer_release(it->second.ahb);
+                        m_ahbByInode.erase(it);
+                        LOGI("AHB pool: released slot %u (guest destroy)", req.width);
+                        break;
+                    }
+                }
+            }
+            send(client, &resp, sizeof(resp), MSG_NOSIGNAL);
+            close(client);
+            continue;
+        }
         if (n == sizeof(req) &&
             ((req.flags == 1u && (req.width > 0 || req.height > 0)) ||
              (req.width > 0 && req.height > 0))) {
@@ -1521,7 +1634,11 @@ void WaylandSurfaceServer::ahbPoolLoop() {
                     }
                     {
                         std::lock_guard<std::mutex> lock(m_ahbMutex);
-                        if (m_ahbByInode.size() >= 24) {
+                        // TASK-049: raised 24 -> 64. With guest RELEASE
+                        // messages (protocol v2) steady-state occupancy is
+                        // low, but a swapchain churn burst (resize storms,
+                        // multiple surfaces) must not evict live buffers.
+                        if (m_ahbByInode.size() >= 64) {
                             uint64_t oldestIno = 0;
                             uint64_t minSeq = UINT64_MAX;
                             for (const auto& kv : m_ahbByInode) {

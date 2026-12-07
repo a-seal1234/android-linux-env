@@ -77,6 +77,25 @@ class ArchProvisioningScriptBuilderTest {
     }
 
     @Test
+    fun testDmaHeapAhbHookWidenedBeyondFullFrameWindow() {
+        // TASK-049: the generated guest shim must divert every DMA_HEAP
+        // allocation >= 512 KiB to the host AHardwareBuffer pool (zero-copy
+        // presentation), keep the legacy full-frame flags=1 expansion for the
+        // 24-36 MB window, and reject non-tight strides on exact-size requests.
+        val config = ProvisioningConfig(
+            defaultUser = "developer",
+            shell = "/bin/bash"
+        )
+        val script = ArchProvisioningScriptBuilder.buildScript(config)
+
+        assertTrue(script.contains("ha->len >= 0x80000ULL"))
+        assertTrue(script.contains("ahbFlags = (ha->len >= 0x1800000ULL && ha->len <= 0x2400000ULL) ? 1 : 0"))
+        assertTrue(script.contains("ahbFlags == 1 || pitch == ahbW * 4u"))
+        // The old narrow-only condition must be gone.
+        assertFalse(script.contains("if (ha->len >= 0x1800000ULL && ha->len <= 0x2400000ULL) {"))
+    }
+
+    @Test
     fun testAdditionalPackagesIncluded() {
         val config = ProvisioningConfig(
             additionalPackages = listOf("tmux", "htop", "rust")

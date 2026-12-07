@@ -9,7 +9,7 @@
 **Dev framework:** v0.2
 **Write scope (Allowed Files):** see section 6.
 **Risk:** Medium-High (HyperOS gralloc quirks, fence/tearing behaviour, guest Mesa allocation paths)
-**Status:** **Ready** — drafted 2026-12-07 after the 2026-12-07 code audit of the current DMA-BUF presentation implementation. Not yet claimed.
+**Status:** **In Progress** — drafted 2026-12-07 after the code audit; claimed and Phase 1–2 implemented the same day (LD_FAST AHB client hooks, pool protocol v2, EGLImage-from-pooled-AHB path, PROOT shim widening; `./gradlew test assembleDebug` green, 598 tests). On-device verification revealed the guest compositor allocates frame BOs through the real kernel KGSL/DRM nodes, which the VFS hooks never see — pooling the live session's frames needs a KGSL-alloc spike (scope decision recorded on the board). Evidence: [phase-2-on-device-verification.md](evidence/phase-2-on-device-verification.md).
 **Depends on:** TASK-024 (virtual DRM node + DMA-BUF pipeline), TASK-029 (zero-copy import probes + explicit sync), TASK-035 (Freedreno KGSL default, `FD_MESA_DEBUG=sysmem,noubwc`), TASK-041 (LD_FAST backend + inverted gralloc AHB pool / `ASurfaceControl` direct scanout).
 
 **Verification target:** Xiaomi Pad 8 (Snapdragon 8s Gen 4 / Adreno 825, HyperOS, non-root), live Hyprland session with `DriverMode.FREEDRENO_KGSL`, both `PROOT` and `LD_FAST` backends.

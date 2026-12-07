@@ -829,6 +829,11 @@ private:
 
     bool presentAhbDirectScanout(AHardwareBuffer* ahb, int width, int height, int acquireFenceFd);
 
+    // TASK-049: zero-copy presentation of a pooled host AHardwareBuffer via
+    // EGLImage sampling (scaled/letterboxed geometry, where 1:1 scanout does
+    // not apply). BGRA_8888 AHBs only — the quad shader swizzles .bgr.
+    bool presentPooledAhbViaGl(AHardwareBuffer* ahb, uint32_t width, uint32_t height);
+
     AHardwareBuffer* lookupAhbByFd(int fd);
 
     void startAhbPoolServer();
