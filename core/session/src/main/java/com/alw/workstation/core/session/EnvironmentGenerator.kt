@@ -142,6 +142,17 @@ object EnvironmentGenerator {
             }
         }
 
+        // 5b. OpenCL vendor compute environment (TASK-047) — DEPRECATED/MOOT.
+        // Blender removed OpenCL from Cycles in 3.0 (replaced by CUDA/HIP); Blender
+        // 5.3 Vulkan backend = UI/EEVEE rendering only (developer docs: "doesn't use
+        // Vulkan for running Cycles"); Cycles GPU rendering requires CUDA/OptiX/
+        // HIP/oneAPI/Metal — none available on Adreno 825 → CPU only. The vendor
+        // pull scope is moot; OPENCL_VENDOR_PATH is retained for schema compatibility
+        // but never exercised. EEVEE GPU render works via Turnip Vulkan ICD instead.
+        if (profile.gpu.openCl.enabled) {
+            env["OPENCL_VENDOR_PATH"] = profile.gpu.openCl.vendorPath
+        }
+
         // 6. Low-Latency Audio Subsystem (PulseAudio & PipeWire)
         env["PULSE_SERVER"] = "unix:/run/user/1000/pulse/native"
         env["PIPEWIRE_RUNTIME_DIR"] = "/tmp/rt"

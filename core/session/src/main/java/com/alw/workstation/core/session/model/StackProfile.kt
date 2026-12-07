@@ -75,7 +75,35 @@ data class StackProfile(
          * instead of the verified kms_swrast split. Off by default — the split is the
          * shipped, verified configuration.
          */
-        val forceCompositorZink: Boolean = false
+        val forceCompositorZink: Boolean = false,
+        /**
+         * TASK-047: OpenCL vendor pull enablement for Blender GPU rendering (EE Cycles).
+         * DEPRECATED/MOOT — Blender removed OpenCL from Cycles in 3.0 (replaced by
+         * CUDA/HIP); Blender 5.3 Vulkan backend = UI/EEVEE rendering only (developer
+         * docs: "doesn't use Vulkan for running Cycles"); Cycles GPU rendering requires
+         * CUDA/OptiX/HIP/oneAPI/Metal — none available on Adreno 825 → CPU only.
+         * The OpenClConfig field is retained for schema compatibility but is never
+         * exercised; the OpenClVendorBinder module is marked deprecated/moot.
+         */
+        val openCl: OpenClConfig = OpenClConfig()
+    )
+
+    /**
+     * TASK-047 OpenCL vendor configuration — DEPRECATED/MOOT. Blender removed OpenCL
+     * from Cycles in 3.0 (replaced by CUDA/HIP); Blender 5.3 Vulkan backend = UI/EEVEE
+     * only (developer docs: "doesn't use Vulkan for running Cycles"); Cycles GPU
+     * rendering requires CUDA/OptiX/HIP/oneAPI/Metal — none available on Adreno 825 →
+     * CPU only. The vendor pull scope is moot; retained for schema compatibility.
+     */
+    data class OpenClConfig(
+        val enabled: Boolean = false,
+        val vendorPath: String = "/opt/opencl/vendor",
+        val dependencyList: List<String> = listOf(
+            "libOpenCL.so",
+            "libadreno.so",
+            "libgsl.so",
+            "libseed.so"
+        )
     )
 
     enum class DriverMode {
@@ -187,6 +215,11 @@ data class StackProfile(
                 put("tuDebugNoConform", gpu.tuDebugNoConform)
                 put("forceCompositorZink", gpu.forceCompositorZink)
                 put("environmentOverrides", JSONObject(gpu.environmentOverrides))
+                put("openCl", JSONObject().apply {
+                    put("enabled", gpu.openCl.enabled)
+                    put("vendorPath", gpu.openCl.vendorPath)
+                    put("dependencyList", JSONArray(gpu.openCl.dependencyList))
+                })
             })
             put("display", JSONObject().apply {
                 put("resolutionMode", display.resolutionMode.name.lowercase())
@@ -293,7 +326,8 @@ data class StackProfile(
                     mesaLoaderOverride = gpuObj.optString("mesaLoaderOverride").takeIf { it.isNotBlank() },
                     environmentOverrides = envOverrides,
                     tuDebugNoConform = gpuObj.optBoolean("tuDebugNoConform", false),
-                    forceCompositorZink = gpuObj.optBoolean("forceCompositorZink", false)
+                    forceCompositorZink = gpuObj.optBoolean("forceCompositorZink", false),
+                    openCl = parseOpenClConfig(gpuObj)
                 ),
                 display = DisplayConfig(
                     resolutionMode = ResolutionMode.valueOf(displayObj.optString("resolutionMode", "NATIVE").uppercase()),
@@ -331,6 +365,27 @@ data class StackProfile(
 
         fun fromJsonString(jsonString: String): StackProfile {
             return fromJson(JSONObject(jsonString))
+        }
+
+        /**
+         * TASK-047: parse the OpenCl vendor config from the gpu JSON object.
+         * Defaults to disabled with the standard vendor path + dependency list when
+         * the openCl field is absent (legacy profiles predating TASK-047).
+         */
+        private fun parseOpenClConfig(gpuObj: JSONObject): OpenClConfig {
+            val openClObj = gpuObj.optJSONObject("openCl") ?: return OpenClConfig()
+            val enabled = openClObj.optBoolean("enabled", false)
+            val vendorPath = openClObj.optString("vendorPath", "/opt/opencl/vendor")
+            val depArray = openClObj.optJSONArray("dependencyList")
+            val deps = mutableListOf<String>()
+            if (depArray != null) {
+                for (i in 0 until depArray.length()) {
+                    deps.add(depArray.getString(i))
+                }
+            } else {
+                deps.addAll(listOf("libOpenCL.so", "libadreno.so", "libgsl.so", "libseed.so"))
+            }
+            return OpenClConfig(enabled = enabled, vendorPath = vendorPath, dependencyList = deps)
         }
 
         fun defaultArchXiaomiPad8(): StackProfile {
