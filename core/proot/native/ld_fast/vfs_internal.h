@@ -169,6 +169,7 @@ extern char *(*real_mkdtemp)(char *);
 extern int (*real_bind)(int, const struct sockaddr *, socklen_t);
 extern int (*real_connect)(int, const struct sockaddr *, socklen_t);
 extern ssize_t (*real_sendmsg)(int, const struct msghdr *, int);
+extern int (*real_getsockopt)(int, int, int, void *, socklen_t *);
 extern ssize_t (*real_sendto)(int, const void *, size_t, int, const struct sockaddr *, socklen_t);
 extern int (*real_socket)(int, int, int);
 extern ssize_t (*real_recvfrom)(int, void *, size_t, int, const struct sockaddr *, socklen_t *);

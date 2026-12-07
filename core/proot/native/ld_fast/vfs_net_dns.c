@@ -908,6 +908,31 @@ ssize_t sendmsg(int sockfd, const struct msghdr *msg, int flags) {
     return real_sendmsg(sockfd, msg, flags);
 }
 
+/* Symmetric fake root for D-Bus EXTERNAL auth (TASK: kdenlive drawer launch).
+ * getuid()/geteuid() report 0 below, so D-Bus clients announce EXTERNAL <uid 0>
+ * while the kernel reports the real Android uid via SO_PEERCRED. dbus-daemon
+ * compares both and rejects every client ("REJECTED EXTERNAL"), leaving libdbus
+ * clients (QtDBus/KF6 → kdenlive, dolphin, ...) hanging with "Did not receive a
+ * reply". Rewriting the returned ucred uid/gid to 0 (pid kept intact) makes
+ * both sides of EXTERNAL auth agree across the whole LD_FAST session. */
+int getsockopt(int sockfd, int level, int optname, void *optval, socklen_t *optlen) {
+    resolve_syms();
+    int rc;
+    if (real_getsockopt) {
+        rc = real_getsockopt(sockfd, level, optname, optval, optlen);
+    } else {
+        rc = (int)raw_syscall6(SYS_getsockopt, sockfd, level, optname,
+                               (long)optval, (long)optlen, 0);
+    }
+    if (rc == 0 && level == SOL_SOCKET && optname == SO_PEERCRED &&
+        optval != NULL && optlen != NULL && *optlen >= (socklen_t)sizeof(struct ucred)) {
+        struct ucred *cr = (struct ucred *)optval;
+        cr->uid = 0;
+        cr->gid = 0;
+    }
+    return rc;
+}
+
 /* Fake root (UID/GID 0) so dbus-run-session, Hyprland, and pacman work without /etc/passwd Android UID */
 uid_t getuid(void) { return 0; }
 uid_t geteuid(void) { return 0; }

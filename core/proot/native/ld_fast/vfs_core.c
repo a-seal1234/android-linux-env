@@ -71,6 +71,7 @@ char *(*real_mkdtemp)(char *) = NULL;
 int (*real_bind)(int, const struct sockaddr *, socklen_t) = NULL;
 int (*real_connect)(int, const struct sockaddr *, socklen_t) = NULL;
 ssize_t (*real_sendmsg)(int, const struct msghdr *, int) = NULL;
+int (*real_getsockopt)(int, int, int, void *, socklen_t *) = NULL;
 ssize_t (*real_sendto)(int, const void *, size_t, int, const struct sockaddr *, socklen_t) = NULL;
 int (*real_socket)(int, int, int) = NULL;
 ssize_t (*real_recvfrom)(int, void *, size_t, int, const struct sockaddr *,
@@ -188,6 +189,7 @@ void resolve_syms(void) {
     real_bind = dlsym(RTLD_NEXT, "bind");
     real_connect = dlsym(RTLD_NEXT, "connect");
     real_sendmsg = dlsym(RTLD_NEXT, "sendmsg");
+    real_getsockopt = dlsym(RTLD_NEXT, "getsockopt");
     real_sendto = dlsym(RTLD_NEXT, "sendto");
     real_socket = dlsym(RTLD_NEXT, "socket");
     real_recvfrom = dlsym(RTLD_NEXT, "recvfrom");
@@ -483,6 +485,12 @@ void vfs_preload_init(void) {
         add_mount("/sys", NULL, MOUNT_PASSTHROUGH);
         add_mount("/sdcard", NULL, MOUNT_PASSTHROUGH);
         add_mount("/storage", NULL, MOUNT_PASSTHROUGH);
+        /* Android shared-storage alias: /mnt/sdcard is the classic external
+         * storage mountpoint. Without this rewrite it falls through to the
+         * rootfs default (<rootfs>/mnt/sdcard/...) and 404s for every Linux
+         * app. Rewrite to /storage/emulated/0, which then matches the
+         * /storage passthrough entry above. Verified on-device 2026-12-07. */
+        add_mount("/mnt/sdcard", "/storage/emulated/0", MOUNT_REWRITE);
         add_mount("/data", NULL, MOUNT_PASSTHROUGH);
         add_mount("/system", NULL, MOUNT_PASSTHROUGH);
         add_mount("/vendor", NULL, MOUNT_PASSTHROUGH);
