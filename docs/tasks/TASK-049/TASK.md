@@ -9,7 +9,7 @@
 **Dev framework:** v0.2
 **Write scope (Allowed Files):** see section 6.
 **Risk:** Medium-High (HyperOS gralloc quirks, fence/tearing behaviour, guest Mesa allocation paths)
-**Status:** **Deferred — parked on hold until [TASK-050](../TASK-050/TASK.md) (LD_FAST Terminal & App Compatibility Polish) is done** (parked 2026-12-07). Drafted 2026-12-07 after the code audit; claimed and Phase 1–2 implemented the same day (LD_FAST AHB client hooks, pool protocol v2, EGLImage-from-pooled-AHB path, PROOT shim widening; `./gradlew test assembleDebug` green, 598 tests). On-device verification revealed the guest compositor allocates frame BOs through the real kernel KGSL/DRM nodes, which the VFS hooks never see — pooling the live session's frames needs a KGSL spike. **The Freedreno KGSL zero-copy spike stays inside this task** (no separate task created); the two next-step candidate paths are recorded in §2.4. Evidence: [phase-2-on-device-verification.md](evidence/phase-2-on-device-verification.md).
+**Status:** **Done** (2026-12-07). Phase 1–2 implemented the same day (LD_FAST AHB client hooks, pool protocol v2, EGLImage-from-pooled-AHB path, PROOT shim widening; `./gradlew test assembleDebug` green, 598 tests). The Freedreno KGSL zero-copy spike (candidate **B** — `IOCTL_KGSL_GPUOBJ_IMPORT` from pooled AHB, plus the guest `DMA_HEAP_IOCTL_ALLOC` size-mode direct hook in `vfs_dri.c`) landed in-guest and **phase 3 verified on the live session: 600/600 presented frames pool-backed via `presentAhbDirectScanout()` (100 %), zero `mmap` fallback, zero pool rejects, flat `MemAvailable`** (AC-01/02/03/05 pass; AC-04 drag+video load test and the AC-06 restart-diff are recorded as open follow-ups in the evidence). Evidence: [phase-2-on-device-verification.md](evidence/phase-2-on-device-verification.md), [phase-3-zero-copy-verification.md](evidence/phase-3-zero-copy-verification.md).
 **Depends on:** TASK-024 (virtual DRM node + DMA-BUF pipeline), TASK-029 (zero-copy import probes + explicit sync), TASK-035 (Freedreno KGSL default, `FD_MESA_DEBUG=sysmem,noubwc`), TASK-041 (LD_FAST backend + inverted gralloc AHB pool / `ASurfaceControl` direct scanout).
 
 **Verification target:** Xiaomi Pad 8 (Snapdragon 8s Gen 4 / Adreno 825, HyperOS, non-root), live Hyprland session with `DriverMode.FREEDRENO_KGSL`, both `PROOT` and `LD_FAST` backends.
@@ -173,8 +173,8 @@ Out of scope: guest Mesa/freedreno source (prebuilt `lfdevs/mesa-for-android-con
 
 ## 7. Evidence
 
-- (to be created) `docs/tasks/TASK-049/evidence/phase-0-allocation-audit.md`
-- (to be created) `docs/tasks/TASK-049/evidence/phase-3-on-device-verification.md`
+- [phase-2-on-device-verification.md](evidence/phase-2-on-device-verification.md) — allocation-path audit + blocked-baseline capture.
+- [phase-3-zero-copy-verification.md](evidence/phase-3-zero-copy-verification.md) — live-session zero-copy verification (100 % scanout coverage, zero mmap fallback), screenshot + raw logcat captures, churn/leak findings, AC table.
 
 ## 8. History
 
@@ -187,3 +187,14 @@ Out of scope: guest Mesa/freedreno source (prebuilt `lfdevs/mesa-for-android-con
   The Freedreno KGSL zero-copy spike is **not** split into a separate task — the two
   next-step candidate paths (**A:** `VK_EXT_external_memory_dma_buf` host import;
   **B:** `IOCTL_KGSL_GPUOBJ_IMPORT` from pooled AHB) are recorded in §2.4.
+- **2026-12-07 (resumed, Done)** — Candidate **B** implemented: guest `vfs_dri.c`
+  size-mode `DMA_HEAP_IOCTL_ALLOC` hook (flags=1 byte-size encoding → host panel-width
+  expansion, tight-stride enforcement) + host pool-server size-mode allocation and
+  stride-rejection guard. Live-session verification (23:10–23:21, Pad 8
+ `192.168.51.161:42689`): **600/600 commits presented via `presentAhbDirectScanout`**
+  (buffers 18/22/24, release 1:1), **zero mmap fallback**, 24 fps damage-driven
+  idle commits at 100 % coverage, screenshot clean, `MemAvailable` flat. Write scope
+  widened to `core/proot/native/ld_fast/**` for the spike (guest-side hooking). Open
+  follow-ups recorded in the evidence: AC-04 drag/video load test, AC-06 restart
+  diff, guest 28 MiB alloc churn (~20–28/min) + silent LRU evictions + missing
+  v2 release on the dma-heap-direct path.

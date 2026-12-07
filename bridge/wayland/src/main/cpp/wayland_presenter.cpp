@@ -1583,11 +1583,17 @@ void WaylandSurfaceServer::ahbPoolLoop() {
 
             uint32_t allocW = req.width;
             uint32_t allocH = req.height;
+            // TASK-049 (KGSL zero-copy spike): flags==1 carries a raw byte
+            // size (width=len_lo32, height=len_hi32) from the guest dma-heap
+            // hook; expand to the panel width so the guest row layout agrees.
+            const bool sizeMode = (req.flags == 1u);
             if (req.flags == 1u) {
                 const uint64_t reqBytes = (static_cast<uint64_t>(req.height) << 32) | req.width;
                 allocW = (m_width > 0) ? static_cast<uint32_t>(m_width) : 3200u;
                 const uint64_t rowBytes = static_cast<uint64_t>(allocW) * 4u;
                 allocH = static_cast<uint32_t>((reqBytes + rowBytes - 1u) / rowBytes);
+                LOGI("AHB pool: size-mode alloc reqBytes=%llu -> %ux%u",
+                     static_cast<unsigned long long>(reqBytes), allocW, allocH);
             }
 
             AHardwareBuffer_Desc desc{};
@@ -1632,7 +1638,16 @@ void WaylandSurfaceServer::ahbPoolLoop() {
                     if (sizeBytes == 0) {
                         sizeBytes = static_cast<uint64_t>(strideBytes) * actual.height;
                     }
-                    {
+                    // TASK-049: size-mode buffers are presented with the
+                    // guest's tight panel-width row layout; a padded gralloc
+                    // stride would shear rows, so reject instead of pooling.
+                    if (sizeMode && strideBytes != allocW * 4u) {
+                        LOGW("AHB pool: size-mode %ux%u rejected (stride %u != tight %u)",
+                             allocW, allocH, strideBytes, allocW * 4u);
+                        AHardwareBuffer_release(ahb);
+                        ahb = nullptr;
+                    }
+                    if (ahb != nullptr) {
                         std::lock_guard<std::mutex> lock(m_ahbMutex);
                         // TASK-049: raised 24 -> 64. With guest RELEASE
                         // messages (protocol v2) steady-state occupancy is

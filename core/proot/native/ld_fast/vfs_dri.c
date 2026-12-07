@@ -7,6 +7,259 @@
 
 uint64_t g_dri_fd_mask[MAX_TRACKED_FDS / 64];
 
+/* ============================================================================
+ * TASK-049: KGSL / dma-heap device fd tracking + audit tracer
+ * ========================================================================= */
+
+uint64_t g_dev_fd_mask[MAX_TRACKED_FDS / 64];
+
+bool is_dev_fd(int fd) {
+    if (__builtin_expect(fd < 0 || fd >= MAX_TRACKED_FDS, 0)) return false;
+    uint64_t word = __atomic_load_n(&g_dev_fd_mask[fd >> 6], __ATOMIC_RELAXED);
+    return ((word >> (fd & 63)) & 1ULL) != 0;
+}
+
+void set_dev_fd(int fd) {
+    if (fd >= 0 && fd < MAX_TRACKED_FDS) {
+        __atomic_fetch_or(&g_dev_fd_mask[fd >> 6], 1ULL << (fd & 63), __ATOMIC_RELEASE);
+    }
+}
+
+void clear_dev_fd(int fd) {
+    if (fd >= 0 && fd < MAX_TRACKED_FDS) {
+        __atomic_fetch_and(&g_dev_fd_mask[fd >> 6], ~(1ULL << (fd & 63)), __ATOMIC_RELEASE);
+    }
+}
+
+bool is_kgsl_path(const char *path) {
+    if (path == NULL) return false;
+    return strncmp(path, "/dev/kgsl-3d", 12) == 0;
+}
+
+bool is_dma_heap_path(const char *path) {
+    return path != NULL && strncmp(path, "/dev/dma_heap/", 15) == 0;
+}
+
+bool is_dev_open_trackable(const char *path) {
+    return is_kgsl_path(path) || is_dma_heap_path(path) ||
+           is_dri_path(path) ||
+           (path != NULL && strncmp(path, "/dev/udmabuf", 12) == 0);
+}
+
+/* Human-readable fd target + size, for trace lines. */
+void alw_dev_fd_info(int fd, char *out, size_t outsz) {
+    out[0] = '\0';
+    if (fd < 0) { snprintf(out, outsz, "fd=<neg>"); return; }
+    char path[64], link[256];
+    snprintf(path, sizeof(path), "/proc/self/fd/%d", fd);
+    ssize_t ln = (real_readlinkat != NULL)
+                   ? real_readlinkat(AT_FDCWD, path, link, sizeof(link) - 1) : -1;
+    struct stat st;
+    int have_st = (fstat(fd, &st) == 0);
+    if (ln > 0) {
+        link[ln] = '\0';
+        snprintf(out, outsz, "%s size=%lld ino=%llu", link,
+                 have_st ? (long long)st.st_size : -1LL,
+                 have_st ? (unsigned long long)st.st_ino : 0ULL);
+    } else {
+        snprintf(out, outsz, "fd=%d size=%lld", fd,
+                 have_st ? (long long)st.st_size : -1LL);
+    }
+}
+
+/* KGSL UAPI ioctl numbers (msm_kgsl.h, KGSL_IOC_TYPE 0x09) used by the
+ * guest Mesa kgsl Gallium driver + the kernel dma-heap/DRM front ends. */
+#define ALW_KGSL_IOC_DEVICE_GETPROPERTY  0xC0180902UL
+#define ALW_KGSL_IOC_GPUMEM_ALLOC_ID     0xC0300934UL
+#define ALW_KGSL_IOC_GPUMEM_FREE_ID     0xC0080935UL
+#define ALW_KGSL_IOC_TIMESTAMP_EVENT    0xC0200933UL
+#define ALW_KGSL_IOC_GPUMEM_SYNC_CACHE  0x40200937UL
+#define ALW_KGSL_IOC_GPUOBJ_IMPORT      0xC0200948UL
+#define ALW_KGSL_IOC_GPUOBJ_INFO        0xC0300947UL
+#define ALW_KGSL_IOC_GPUOBJ_SYNC        0x40100949UL
+#define ALW_KGSL_IOC_GPU_COMMAND        0xC040094AUL
+#define ALW_DMA_HEAP_IOCTL_ALLOC_TR     0xC0184800UL
+#define ALW_DRM_IOCTL_MODE_CREATE_DUMB_TR 0xC02064B2UL
+
+bool alw_dev_trace_enabled(void) {
+    static int s_enabled = -1;
+    if (__atomic_load_n(&s_enabled, __ATOMIC_RELAXED) < 0) {
+        int enabled = getenv("ALW_KGSL_TRACE") != NULL;
+        __atomic_store_n(&s_enabled, enabled, __ATOMIC_RELAXED);
+    }
+    return __atomic_load_n(&s_enabled, __ATOMIC_RELAXED) != 0;
+}
+
+/* Append-only trace log, raw syscalls only (never recurses into hooked I/O).
+ * The path is VFS-translated first (a raw openat of the literal guest path
+ * would hit the host /tmp, which does not exist in the app namespace), so
+ * the log lands in <fakefs>/tmp/alw_kgsl_trace.log. */
+static void alw_dev_trace_write(const char *buf, int n) {
+    static int s_fd = -2; /* -2 = unset, -1 = unavailable */
+    if (__atomic_load_n(&s_fd, __ATOMIC_RELAXED) == -2) {
+        char tpath[PATH_MAX];
+        const char *tp = translate_path("/tmp/alw_kgsl_trace.log",
+                                        tpath, sizeof(tpath));
+        int fd = (int)raw_syscall6(SYS_openat, (long)AT_FDCWD, (long)tp,
+                                   (long)(O_WRONLY | O_CREAT | O_APPEND),
+                                   0644, 0, 0);
+        __atomic_store_n(&s_fd, fd, __ATOMIC_RELAXED);
+    }
+    int fd = __atomic_load_n(&s_fd, __ATOMIC_RELAXED);
+    if (fd >= 0 && n > 0) {
+        /* Prepend "[pid=N] " so multi-process guest sessions stay
+         * correlatable in the shared append-only log. */
+        long pid = (long)raw_syscall6(SYS_getpid, 0, 0, 0, 0, 0, 0);
+        char head[32];
+        int hn = snprintf(head, sizeof(head), "[pid=%ld] ", pid);
+        if (hn > 0 && hn < (int)sizeof(head)) {
+            char line[320];
+            int ln = snprintf(line, sizeof(line), "%.*s%.*s", hn, head, n, buf);
+            if (ln > 0) {
+                (void)raw_syscall6(SYS_write, (long)fd, (long)line, (long)ln, 0, 0, 0);
+                return;
+            }
+        }
+        (void)raw_syscall6(SYS_write, (long)fd, (long)buf, (long)n, 0, 0, 0);
+    }
+}
+
+void alw_dev_open_trace(const char *path, int fd) {
+    if (!alw_dev_trace_enabled()) return;
+    char buf[192];
+    int n = snprintf(buf, sizeof(buf), "open fd=%d path=%s\n", fd, path ? path : "?");
+    alw_dev_trace_write(buf, n);
+}
+
+void alw_dev_trace_raw(const char *buf, int n) {
+    if (!alw_dev_trace_enabled()) return;
+    alw_dev_trace_write(buf, n);
+}
+
+void alw_dev_ioctl_trace(int fd, unsigned long request, void *arg) {
+    if (!alw_dev_trace_enabled() || arg == NULL) {
+        if (!alw_dev_trace_enabled()) return;
+        char buf[128];
+        int n = snprintf(buf, sizeof(buf), "ioctl fd=%d req=%lx (no arg)\n",
+                         fd, request);
+        alw_dev_trace_write(buf, n);
+        return;
+    }
+    /* Trace-time only: resolve the fd target to label the fd kind. */
+    char path[64], link[256];
+    snprintf(path, sizeof(path), "/proc/self/fd/%d", fd);
+    ssize_t ln = (real_readlinkat != NULL)
+                   ? real_readlinkat(AT_FDCWD, path, link, sizeof(link) - 1) : -1;
+    const char *kind = "other";
+    if (ln > 0) {
+        link[ln] = '\0';
+        if (strstr(link, "kgsl") != NULL) kind = "kgsl";
+        else if (strstr(link, "dma_heap") != NULL) kind = "dmaheap";
+        else if (strstr(link, "renderD128") != NULL) kind = "dri";
+    }
+    char buf[256];
+    int n;
+    switch (request) {
+    case ALW_KGSL_IOC_GPUMEM_ALLOC_ID: {
+        /* struct kgsl_gpumem_alloc_id { u32 id; u32 flags; size_t size;
+         * size_t mmapsize; unsigned long gpuaddr; unsigned long pad[2]; } */
+        struct { uint32_t id; uint32_t flags; uint64_t size;
+                 uint64_t mmapsize; uint64_t gpuaddr; } *a = arg;
+        n = snprintf(buf, sizeof(buf),
+                     "ioctl fd=%d %s req=%lx GPUMEM_ALLOC_ID id=%u flags=%lx size=%llu mmapsize=%llu gpuaddr=%lx\n",
+                     fd, kind, request, a->id, (unsigned long)a->flags,
+                     (unsigned long long)a->size, (unsigned long long)a->mmapsize,
+                     (unsigned long)a->gpuaddr);
+        break;
+    }
+    case ALW_KGSL_IOC_GPUMEM_FREE_ID: {
+        uint32_t id = *(uint32_t *)arg;
+        n = snprintf(buf, sizeof(buf), "ioctl fd=%d %s req=%lx GPUMEM_FREE_ID id=%u\n",
+                     fd, kind, request, id);
+        break;
+    }
+    case ALW_KGSL_IOC_GPUOBJ_IMPORT: {
+        /* struct kgsl_gpuobj_import { u64 priv; u64 priv_len; u64 flags;
+         * u32 type; u32 id; } — priv points at type-specific data. */
+        struct { uint64_t priv; uint64_t priv_len; uint64_t flags;
+                 uint32_t type; uint32_t id; } *a = arg;
+        int priv_fd = (a->priv && a->priv_len >= sizeof(int))
+                        ? *(int *)(uintptr_t)a->priv : -1;
+        char fdinfo[256];
+        alw_dev_fd_info(priv_fd, fdinfo, sizeof(fdinfo));
+        n = snprintf(buf, sizeof(buf),
+                     "ioctl fd=%d %s req=%lx GPUOBJ_IMPORT type=%u id=%u priv_fd=%d [%s] priv_len=%llu flags=%lx\n",
+                     fd, kind, request, a->type, a->id, priv_fd, fdinfo,
+                     (unsigned long long)a->priv_len, (unsigned long)a->flags);
+        break;
+    }
+    case ALW_KGSL_IOC_GPUOBJ_INFO: {
+        struct { uint64_t gpuaddr; uint64_t flags; uint64_t size;
+                 uint64_t va_len; uint64_t va_addr; uint32_t id; } *a = arg;
+        n = snprintf(buf, sizeof(buf),
+                     "ioctl fd=%d %s req=%lx GPUOBJ_INFO id=%u size=%llu va_len=%llu gpuaddr=%lx\n",
+                     fd, kind, request, a->id, (unsigned long long)a->size,
+                     (unsigned long long)a->va_len, (unsigned long)a->gpuaddr);
+        break;
+    }
+    case ALW_DMA_HEAP_IOCTL_ALLOC_TR: {
+        /* struct dma_heap_allocation_data { u64 len; u32 fd; u32 fd_flags;
+         * u64 heap_flags; } */
+        struct { uint64_t len; uint32_t fd; uint32_t fd_flags;
+                 uint64_t heap_flags; } *a = arg;
+        n = snprintf(buf, sizeof(buf),
+                     "ioctl fd=%d %s req=%lx DMA_HEAP_ALLOC len=%llu fd=%u fd_flags=%x heap=%lx\n",
+                     fd, kind, request, (unsigned long long)a->len,
+                     a->fd, a->fd_flags, (unsigned long)a->heap_flags);
+        break;
+    }
+    case ALW_DRM_IOCTL_MODE_CREATE_DUMB_TR: {
+        struct { uint32_t h; uint32_t w; uint32_t bpp; uint32_t flags;
+                 uint32_t handle; uint32_t pitch; uint64_t size; } *a = arg;
+        n = snprintf(buf, sizeof(buf),
+                     "ioctl fd=%d %s req=%lx CREATE_DUMB %ux%ux%u flags=%x\n",
+                     fd, kind, request, a->w, a->h, a->bpp, a->flags);
+        break;
+    }
+    default: {
+        /* Per-frame spam suppression: log only the first 20 occurrences of
+         * the high-frequency ioctls (sync/command/timestamp). */
+        static __thread unsigned spam_count[8];
+        static const unsigned long spam_reqs[8] = {
+            0x40100949UL, 0x40200937UL, 0xC040094AUL, 0xC0200933UL,
+            0x400C0907UL, 0x40040914UL, 0xC0080913UL, 0xC0180902UL
+        };
+        int suppressed = 0;
+        for (int i = 0; i < 8; i++) {
+            if (request == spam_reqs[i]) {
+                if (spam_count[i] >= 20) { suppressed = 1; break; }
+                spam_count[i]++;
+            }
+        }
+        if (suppressed) return;
+        /* Dump only as many bytes as the ioctl number's size field allows
+         * (bits 16-29), so we never read past the caller's arg struct. */
+        unsigned nr = (unsigned)(request >> 8) & 0xff;
+        unsigned type = (unsigned)(request >> 24) & 0xff;
+        unsigned sz = (unsigned)((request >> 16) & 0x3fff);
+        if (sz > 48) sz = 48;
+        if (type == 0x09 || type == 'd' || type == 'H') {
+            const uint64_t *w = (const uint64_t *)arg;
+            unsigned long w0 = sz >= 8 ? (unsigned long)w[0] : 0;
+            unsigned long w1 = sz >= 16 ? (unsigned long)w[1] : 0;
+            n = snprintf(buf, sizeof(buf),
+                         "ioctl fd=%d %s req=%lx nr=0x%x sz=%u w0=%lx w1=%lx\n",
+                         fd, kind, request, nr, sz, w0, w1);
+        } else {
+            n = snprintf(buf, sizeof(buf), "ioctl fd=%d %s req=%lx\n",
+                         fd, kind, request);
+        }
+        break;
+    }
+    }
+    alw_dev_trace_write(buf, n);
+}
+
 bool is_dri_fd(int fd) {
     if (__builtin_expect(fd < 0 || fd >= MAX_TRACKED_FDS, 0)) return false;
     uint64_t word = __atomic_load_n(&g_dri_fd_mask[fd >> 6], __ATOMIC_RELAXED);
@@ -276,12 +529,15 @@ static void alw_ahb_debug(const char *event, long a, long b) {
     static int s_fd = -2; /* -2 = unset, -1 = unavailable */
     if (__atomic_load_n(&s_fd, __ATOMIC_RELAXED) == -2) {
         int enabled = getenv("ALW_AHB_DEBUG") != NULL;
-        int fd = enabled
-                     ? (int)raw_syscall6(SYS_openat, (long)AT_FDCWD,
-                                         (long)"/tmp/alw_ahb_debug.log",
-                                         (long)(O_WRONLY | O_CREAT | O_APPEND),
-                                         0644, 0, 0)
-                     : -1;
+        int fd = -1;
+        if (enabled) {
+            char tpath[PATH_MAX];
+            const char *tp = translate_path("/tmp/alw_ahb_debug.log",
+                                            tpath, sizeof(tpath));
+            fd = (int)raw_syscall6(SYS_openat, (long)AT_FDCWD, (long)tp,
+                                   (long)(O_WRONLY | O_CREAT | O_APPEND),
+                                   0644, 0, 0);
+        }
         __atomic_store_n(&s_fd, fd, __ATOMIC_RELAXED);
     }
     int fd = __atomic_load_n(&s_fd, __ATOMIC_RELAXED);
@@ -392,25 +648,86 @@ static void alw_ahb_release(uint32_t slot_id) {
     (void)alw_ahb_roundtrip(&req, &resp);
 }
 
+/* ==========================================================================
+ * TASK-049 (Freedreno KGSL zero-copy spike): pooled dma-heap substitution.
+ *
+ * On-device audit (2026-12-07, ALW_KGSL_TRACE) proved the guest Mesa kgsl
+ * driver allocates every frame/scanout BO through DMA_HEAP_IOCTL_ALLOC on
+ * /dev/dma_heap/system, imports it into KGSL itself via IOCTL_KGSL_GPUOBJ_IMPORT
+ * (type=3, KGSL_USER_MEM_TYPE_DMABUF — verified to accept pooled gralloc
+ * dma-bufs on-device) and "exports" it by dup()ing the original fd. So
+ * substituting the dma-heap fd with a pooled AHardwareBuffer fd makes the
+ * host lookupAhbByFd() inode match hit with no KGSL-object faking at all.
+ *
+ * Slot lifetime: the guest duplicates pooled fds through paths LD_FAST does
+ * not hook (fcntl F_DUPFD_CLOEXEC), so close/dup-based refcounting would
+ * release slots that are still live (observed on-device: every slot released
+ * ~2 ms after allocation, emptying the pool). Pooled dma-heap slots are
+ * therefore kept until the host LRU (use-aware, cap 64) or the session
+ * teardown release reclaims them.
+ * ======================================================================== */
+
+/* Kill switch for the dma-heap -> pooled-AHB substitution (independent of
+ * the master ALW_AHB_POOL client switch): ALW_AHB_KGSL=0 restores the pure
+ * kernel dma-heap path for frame BOs. */
+static bool alw_ahb_kgsl_path_enabled(void) {
+    static int s_enabled = -1;
+    if (__atomic_load_n(&s_enabled, __ATOMIC_RELAXED) < 0) {
+        const char *v = getenv("ALW_AHB_KGSL");
+        int enabled = (v == NULL || v[0] != '0') ? 1 : 0;
+        __atomic_store_n(&s_enabled, enabled, __ATOMIC_RELAXED);
+    }
+    return __atomic_load_n(&s_enabled, __ATOMIC_RELAXED) != 0;
+}
+
 /* TASK-049: DMA_HEAP direct-alloc hook shared by both ioctl() branches.
- * GBM/Aquamarine allocate frame BOs through DMA_HEAP on the (rewritten)
- * virtual render node; backing them with pooled host AHardwareBuffers keeps
- * presentation zero-copy. The guest is NOT told the host stride on this
- * path, so a non-tight host stride (strideBytes != width*4) is rejected to
- * avoid row shear; the caller falls back to the kernel dma-heap. */
+ * GBM/Aquamarine/Mesa-kgsl allocate frame BOs through DMA_HEAP_IOCTL_ALLOC
+ * (byte size in `len`; /dev/dma_heap/system on the FREEDRENO_KGSL path);
+ * backing them with pooled host AHardwareBuffers keeps presentation
+ * zero-copy.
+ *
+ * Encoding: protocol v2 flags=1 ("full-surface expansion") carries the raw
+ * byte size packed as width=len_lo32 / height=len_hi32; the host allocates
+ * a panel-width (m_width) buffer whose size covers the request, so the
+ * guest row layout (its own surface stride) always agrees with the pooled
+ * buffer's stride. The host enforces the tight panel-width stride and
+ * rejects anything it cannot represent; we additionally require the
+ * returned size to cover the request, else fall back to the kernel. */
+#define ALW_AHB_DMAHEAP_MAX_LEN (256ULL * 1024 * 1024)
+
 static bool alw_drm_try_ahb_dma_heap(struct alw_dma_heap_allocation_data *ha) {
-    if (ha == NULL || ha->len < ALW_AHB_MIN_LEN) return false;
-    const uint32_t w = (uint32_t)(ha->len & 0xffffffffULL);
-    const uint32_t h = (uint32_t)(ha->len >> 32);
-    uint32_t pitch = 0;
-    uint64_t size = 0;
-    int ahb_fd = alw_ahb_alloc(w, h, 32, 0, &pitch, &size, NULL);
-    if (ahb_fd < 0) return false;
-    if (pitch != w * 4u) {
+    if (ha == NULL) return false;
+    if (!alw_ahb_client_enabled() || !alw_ahb_kgsl_path_enabled()) return false;
+    const uint64_t len = ha->len;
+    if (len < ALW_AHB_MIN_LEN || len > ALW_AHB_DMAHEAP_MAX_LEN) return false;
+    struct alw_ahb_req req;
+    req.width = (uint32_t)(len & 0xffffffffULL);
+    req.height = (uint32_t)(len >> 32);
+    req.bpp = 32;
+    req.flags = 1; /* host: expand to panel width by byte size */
+    struct alw_ahb_resp resp;
+    int ahb_fd = alw_ahb_roundtrip(&req, &resp);
+    if (ahb_fd < 0) {
+        alw_ahb_debug("dmaheap_pool_fail", (long)(len >> 20), 0);
+        return false;
+    }
+    if (resp.sizeBytes < len) {
         close(ahb_fd);
+        alw_ahb_debug("dmaheap_size_reject", (long)(len >> 20),
+                      (long)(resp.sizeBytes >> 20));
         return false;
     }
     ha->fd = (uint32_t)ahb_fd;
+    alw_ahb_debug("dmaheap_pooled", (long)(len >> 20), (long)resp.slotId);
+    if (alw_dev_trace_enabled()) {
+        char buf[160];
+        int n = snprintf(buf, sizeof(buf),
+                         "dmaheap_pooled len=%llu size=%llu stride=%u slot=%u fd=%d\n",
+                         (unsigned long long)len,
+                         (unsigned long long)resp.sizeBytes,
+                         resp.strideBytes, resp.slotId, ahb_fd);
+        alw_dev_trace_raw(buf, n);
+    }
     return true;
 }
 
@@ -622,6 +939,10 @@ int ioctl(int fd, unsigned long request, ...) {
     if (__builtin_expect(!g_initialized || g_in_init, 0)) {
         return (int)raw_syscall6(SYS_ioctl, fd, (long)request, (long)arg, 0, 0, 0);
     }
+    if (__builtin_expect(alw_dev_trace_enabled(), 0) &&
+        (is_dev_fd(fd) || is_dri_fd(fd))) {
+        alw_dev_ioctl_trace(fd, request, (void *)arg);
+    }
     if (__builtin_expect(!is_dri_fd(fd), 1)) {
         /* TASK-049: guests that open /dev/dma_heap/{system,qcom,system}
          * directly (passthrough) allocate frame BOs here; back them with
@@ -681,12 +1002,24 @@ int ioctl(int fd, unsigned long request, ...) {
     return emulate_dri_ioctl(fd, request, arg);
 }
 
+static void alw_dev_mmap_trace(int fd, unsigned long length, unsigned long long offset) {
+    if (!alw_dev_trace_enabled()) return;
+    if (!is_dev_fd(fd) && !is_dri_fd(fd)) return;
+    char buf[256];
+    char fdinfo[256];
+    alw_dev_fd_info(fd, fdinfo, sizeof(fdinfo));
+    int n = snprintf(buf, sizeof(buf), "mmap fd=%d [%s] len=%lu off=%llx\n",
+                     fd, fdinfo, length, offset);
+    alw_dev_trace_write(buf, n);
+}
+
 void *mmap(void *addr, size_t length, int prot, int flags, int fd, off_t offset) {
     if (__builtin_expect(!g_initialized || g_in_init, 0)) {
         long r = raw_syscall6(SYS_mmap, (long)addr, (long)length, prot, flags, fd, (long)offset);
         return (void *)r;
     }
     resolve_syms();
+    alw_dev_mmap_trace(fd, (unsigned long)length, (unsigned long long)offset);
     if (__builtin_expect(!is_dri_fd(fd) || offset == 0, 1)) {
         return real_mmap(addr, length, prot, flags, fd, offset);
     }
@@ -703,6 +1036,7 @@ void *mmap(void *addr, size_t length, int prot, int flags, int fd, off_t offset)
 
 void *mmap64(void *addr, size_t length, int prot, int flags, int fd, off64_t offset) {
     resolve_syms();
+    alw_dev_mmap_trace(fd, (unsigned long)length, (unsigned long long)offset);
     if (__builtin_expect(!is_dri_fd(fd) || offset == 0, 1)) {
         return real_mmap64 ? real_mmap64(addr, length, prot, flags, fd, offset)
                            : real_mmap(addr, length, prot, flags, fd, (off_t)offset);

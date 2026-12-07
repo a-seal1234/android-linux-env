@@ -236,6 +236,23 @@ bool is_dri_path(const char *path);
 bool is_dri_stat_target(const char *path);
 int emulate_dri_ioctl(int fd, unsigned long request, unsigned long arg);
 
+/* TASK-049: KGSL / dma-heap device fd tracking + audit tracer.
+ * g_dev_fd_mask tracks fds opened on /dev/kgsl-3d and /dev/dma_heap paths.
+ * alw_dev_ioctl_trace() logs ioctl traffic on those fds (and DRI fds) when
+ * ALW_KGSL_TRACE=1, for the zero-copy allocation-path audit. */
+extern uint64_t g_dev_fd_mask[MAX_TRACKED_FDS / 64];
+bool is_dev_fd(int fd);
+void set_dev_fd(int fd);
+void clear_dev_fd(int fd);
+bool is_kgsl_path(const char *path);
+bool is_dma_heap_path(const char *path);
+bool is_dev_open_trackable(const char *path);
+bool alw_dev_trace_enabled(void);
+void alw_dev_fd_info(int fd, char *out, size_t outsz);
+void alw_dev_ioctl_trace(int fd, unsigned long request, void *arg);
+void alw_dev_open_trace(const char *path, int fd);
+void alw_dev_trace_raw(const char *buf, int n);
+
 /* PTY helpers */
 int alw_ioctl_swallow(unsigned long request);
 pid_t alw_pgrp_for_fd(int fd);

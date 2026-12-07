@@ -80,8 +80,11 @@ class ArchProvisioningScriptBuilderTest {
     fun testDmaHeapAhbHookWidenedBeyondFullFrameWindow() {
         // TASK-049: the generated guest shim must divert every DMA_HEAP
         // allocation >= 512 KiB to the host AHardwareBuffer pool (zero-copy
-        // presentation), keep the legacy full-frame flags=1 expansion for the
-        // 24-36 MB window, and reject non-tight strides on exact-size requests.
+        // presentation). The dma-heap `len` field is a raw byte size, so the
+        // shim encodes it as (lo32, hi32) and always uses the host flags=1
+        // "full-surface expansion" mode (panel-width, size-covering buffer);
+        // the host enforces the tight stride and rejects what it cannot
+        // represent, so the shim only accepts size-covering responses.
         val config = ProvisioningConfig(
             defaultUser = "developer",
             shell = "/bin/bash"
@@ -89,10 +92,13 @@ class ArchProvisioningScriptBuilderTest {
         val script = ArchProvisioningScriptBuilder.buildScript(config)
 
         assertTrue(script.contains("ha->len >= 0x80000ULL"))
-        assertTrue(script.contains("ahbFlags = (ha->len >= 0x1800000ULL && ha->len <= 0x2400000ULL) ? 1 : 0"))
-        assertTrue(script.contains("ahbFlags == 1 || pitch == ahbW * 4u"))
-        // The old narrow-only condition must be gone.
-        assertFalse(script.contains("if (ha->len >= 0x1800000ULL && ha->len <= 0x2400000ULL) {"))
+        assertTrue(script.contains("(uint32_t)(ha->len & 0xffffffffULL)"))
+        assertTrue(script.contains("(uint32_t)(ha->len >> 32), 32, 1, &pitch, &sz"))
+        assertTrue(script.contains("ahbFd >= 0 && sz >= ha->len"))
+        // The old broken packed-w/h decode (len is a byte size, not w/h)
+        // and the narrow 24-36 MB flags split must be gone.
+        assertFalse(script.contains("ahbFlags = (ha->len >= 0x1800000ULL && ha->len <= 0x2400000ULL) ? 1 : 0"))
+        assertFalse(script.contains("if (ahbW > 0 && ahbH > 0 && ha->len >= 0x80000ULL) {"))
     }
 
     @Test

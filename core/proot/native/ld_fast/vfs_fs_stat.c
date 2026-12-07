@@ -209,6 +209,11 @@ int open(const char *pathname, int flags, ...) {
                             : translate_path_follow(pathname, buf, sizeof(buf));
     int fd = (int)raw_syscall6(SYS_openat, AT_FDCWD, (long)tpath, flags, mode, 0, 0);
     if (dri && fd >= 0) set_dri_fd(fd);
+    if (fd >= 0 && is_dev_open_trackable(pathname)) {
+        if (is_kgsl_path(pathname) || is_dma_heap_path(pathname) ||
+            strncmp(pathname, "/dev/udmabuf", 12) == 0) set_dev_fd(fd);
+        alw_dev_open_trace(pathname, fd);
+    }
     return fd;
 }
 
@@ -242,6 +247,11 @@ int open64(const char *pathname, int flags, ...) {
                             : translate_path_follow(pathname, buf, sizeof(buf));
     int fd = (int)raw_syscall6(SYS_openat, AT_FDCWD, (long)tpath, flags, mode, 0, 0);
     if (dri && fd >= 0) set_dri_fd(fd);
+    if (fd >= 0 && is_dev_open_trackable(pathname)) {
+        if (is_kgsl_path(pathname) || is_dma_heap_path(pathname) ||
+            strncmp(pathname, "/dev/udmabuf", 12) == 0) set_dev_fd(fd);
+        alw_dev_open_trace(pathname, fd);
+    }
     return fd;
 }
 
@@ -292,6 +302,11 @@ int openat(int dirfd, const char *pathname, int flags, ...) {
                             : pathname;
     int fd = (int)raw_syscall6(SYS_openat, dirfd, (long)tpath, flags, mode, 0, 0);
     if (dri && fd >= 0) set_dri_fd(fd);
+    if (fd >= 0 && is_dev_open_trackable(pathname)) {
+        if (is_kgsl_path(pathname) || is_dma_heap_path(pathname) ||
+            strncmp(pathname, "/dev/udmabuf", 12) == 0) set_dev_fd(fd);
+        alw_dev_open_trace(pathname, fd);
+    }
     return fd;
 }
 
@@ -326,6 +341,11 @@ int openat64(int dirfd, const char *pathname, int flags, ...) {
                             : pathname;
     int fd = (int)raw_syscall6(SYS_openat, dirfd, (long)tpath, flags, mode, 0, 0);
     if (dri && fd >= 0) set_dri_fd(fd);
+    if (fd >= 0 && is_dev_open_trackable(pathname)) {
+        if (is_kgsl_path(pathname) || is_dma_heap_path(pathname) ||
+            strncmp(pathname, "/dev/udmabuf", 12) == 0) set_dev_fd(fd);
+        alw_dev_open_trace(pathname, fd);
+    }
     return fd;
 }
 
@@ -348,6 +368,11 @@ int openat2(int dirfd, const char *pathname, const struct open_how *how, size_t 
                             : pathname;
     int fd = (int)raw_syscall6(SYS_openat2, dirfd, (long)tpath, (long)how, (long)size, 0, 0);
     if (dri && fd >= 0) set_dri_fd(fd);
+    if (fd >= 0 && is_dev_open_trackable(pathname)) {
+        if (is_kgsl_path(pathname) || is_dma_heap_path(pathname) ||
+            strncmp(pathname, "/dev/udmabuf", 12) == 0) set_dev_fd(fd);
+        alw_dev_open_trace(pathname, fd);
+    }
     return fd;
 }
 
@@ -356,13 +381,17 @@ int close(int fd) {
         return (int)raw_syscall6(SYS_close, fd, 0, 0, 0, 0, 0);
     }
     clear_dri_fd(fd);
+    clear_dev_fd(fd);
     return (int)raw_syscall6(SYS_close, fd, 0, 0, 0, 0, 0);
 }
 
 int dup(int oldfd) {
     resolve_syms();
     int newfd = real_dup ? real_dup(oldfd) : (int)real_syscall(SYS_dup, oldfd);
-    if (newfd >= 0 && is_dri_fd(oldfd)) set_dri_fd(newfd);
+    if (newfd >= 0) {
+        if (is_dri_fd(oldfd)) set_dri_fd(newfd);
+        if (is_dev_fd(oldfd)) set_dev_fd(newfd);
+    }
     return newfd;
 }
 
@@ -372,6 +401,8 @@ int dup2(int oldfd, int newfd) {
     if (rc >= 0) {
         if (is_dri_fd(oldfd)) set_dri_fd(rc);
         else clear_dri_fd(rc);
+        if (is_dev_fd(oldfd)) set_dev_fd(rc);
+        else clear_dev_fd(rc);
     }
     return rc;
 }
@@ -382,6 +413,8 @@ int dup3(int oldfd, int newfd, int flags) {
     if (rc >= 0) {
         if (is_dri_fd(oldfd)) set_dri_fd(rc);
         else clear_dri_fd(rc);
+        if (is_dev_fd(oldfd)) set_dev_fd(rc);
+        else clear_dev_fd(rc);
     }
     return rc;
 }

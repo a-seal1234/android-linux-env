@@ -875,9 +875,61 @@ int prctl(int option, ...) {
     return real_prctl(option, a2, a3, a4, a5);
 }
 
+/* TASK-049 audit: recvmsg interposer — logs SCM_RIGHTS fds arriving from
+ * other processes (host-side buffer supply would show up here). Pure
+ * pass-through when ALW_KGSL_TRACE is unset. */
+ssize_t recvmsg(int sockfd, struct msghdr *msg, int flags) {
+    static ssize_t (*real_recvmsg_fn)(int, struct msghdr *, int) = NULL;
+    if (!real_recvmsg_fn) real_recvmsg_fn = dlsym(RTLD_NEXT, "recvmsg");
+    ssize_t rc = real_recvmsg_fn
+                   ? real_recvmsg_fn(sockfd, msg, flags)
+                   : (ssize_t)raw_syscall6(SYS_recvmsg, sockfd, (long)msg, flags, 0, 0, 0);
+    if (rc > 0 && alw_dev_trace_enabled() && msg && msg->msg_control &&
+        msg->msg_controllen > 0 && msg->msg_controllen <= 4096) {
+        for (struct cmsghdr *cm = CMSG_FIRSTHDR(msg); cm != NULL;
+             cm = CMSG_NXTHDR((struct msghdr *)msg, cm)) {
+            if (cm->cmsg_level == SOL_SOCKET && cm->cmsg_type == SCM_RIGHTS) {
+                size_t nfd = (cm->cmsg_len - CMSG_LEN(0)) / sizeof(int);
+                const int *fds = (const int *)CMSG_DATA(cm);
+                for (size_t i = 0; i < nfd; i++) {
+                    char fdinfo[256], buf[320];
+                    alw_dev_fd_info(fds[i], fdinfo, sizeof(fdinfo));
+                    int n = snprintf(buf, sizeof(buf),
+                                     "recvmsg sockfd=%d fd[%zu]=%d [%s]\n",
+                                     sockfd, i, fds[i], fdinfo);
+                    alw_dev_trace_raw(buf, n);
+                }
+                break;
+            }
+        }
+    }
+    return rc;
+}
+
 ssize_t sendmsg(int sockfd, const struct msghdr *msg, int flags) {
     resolve_syms();
     if (!real_sendmsg) return raw_syscall6(SYS_sendmsg, sockfd, (long)msg, flags, 0, 0, 0);
+    /* TASK-049 audit: log SCM_RIGHTS fds handed to other processes (the
+     * Wayland bridge receives the guest's exported dma-buf fds this way). */
+    if (alw_dev_trace_enabled() && msg && msg->msg_control &&
+        msg->msg_controllen > 0 && msg->msg_controllen <= 4096) {
+        for (struct cmsghdr *cm = CMSG_FIRSTHDR(msg); cm != NULL;
+             cm = CMSG_NXTHDR((struct msghdr *)msg, cm)) {
+            if (cm->cmsg_level == SOL_SOCKET && cm->cmsg_type == SCM_RIGHTS) {
+                size_t nfd = (cm->cmsg_len - CMSG_LEN(0)) / sizeof(int);
+                const int *fds = (const int *)CMSG_DATA(cm);
+                for (size_t i = 0; i < nfd; i++) {
+                    char fdinfo[256], buf[320];
+                    alw_dev_fd_info(fds[i], fdinfo, sizeof(fdinfo));
+                    int n = snprintf(buf, sizeof(buf),
+                                     "sendmsg sockfd=%d fd[%zu]=%d [%s]\n",
+                                     sockfd, i, fds[i], fdinfo);
+                    alw_dev_trace_raw(buf, n);
+                }
+                break;
+            }
+        }
+    }
     if (msg && msg->msg_control && msg->msg_controllen > 0 && msg->msg_controllen <= 4096) {
         int has_cred = 0;
         for (struct cmsghdr *cm = CMSG_FIRSTHDR(msg); cm != NULL; cm = CMSG_NXTHDR((struct msghdr *)msg, cm)) {
