@@ -233,6 +233,55 @@ class ProotRunnerTest {
     }
 
     @Test
+    fun testIsolatedSpawnPreloadsTermuxVaShimForLdFastKgsl() {
+        // TASK-054: isolated PRoot spawns (TASK-040 alw-app-exec path) must carry the
+        // termuxva libdrm interposer, otherwise the guest VA-API path cannot reach the
+        // host AMediaCodec daemon ("Failed to get DRM display").
+        val profile = StackProfile.defaultArchXiaomiPad8().copy(
+            executionBackend = StackProfile.ExecutionBackend.LD_FAST
+        )
+        val sessionRuntimeDir = File(tempDir, "runtime/session-tva")
+        val shimFile = File(tempDir, "rootfs/archlinux-default/usr/lib/libtva_drm_shim_wayland.so")
+        shimFile.parentFile.mkdirs()
+        shimFile.writeText("stub")
+
+        val cmd = runner.buildLaunchCommand(profile, sessionRuntimeDir)
+
+        val envArgs = cmd.arguments.filter { it.contains("=") }
+        // Guest-visible path: the isolated process runs under PRoot.
+        assertTrue(
+            "Isolated LD_FAST spawn must preload the termuxva shim",
+            envArgs.any { it.startsWith("LD_PRELOAD=") && it.contains("libtva_drm_shim_wayland.so") }
+        )
+    }
+
+    @Test
+    fun testIsolatedSpawnSkipsTermuxVaShimWhenAbsentOrBackendMismatch() {
+        val baseProfile = StackProfile.defaultArchXiaomiPad8()
+        val ldFastProfile = baseProfile.copy(
+            executionBackend = StackProfile.ExecutionBackend.LD_FAST
+        )
+
+        // 1. LD_FAST + FREEDRENO_KGSL but the shim file is missing -> no tva preload entry.
+        val cmdNoShim = runner.buildLaunchCommand(ldFastProfile, File(tempDir, "runtime/session-noshim"))
+        val envNoShim = cmdNoShim.arguments.filter { it.contains("=") }
+        assertTrue(
+            envNoShim.none { it.startsWith("LD_PRELOAD=") && it.contains("libtva_drm_shim_wayland.so") }
+        )
+
+        // 2. Shim present but PROOT backend -> no tva preload entry (bridge is LD_FAST-only,
+        //    matching EnvironmentGenerator's TERMUX_VA_* gate).
+        val shimFile = File(tempDir, "rootfs/archlinux-default/usr/lib/libtva_drm_shim_wayland.so")
+        shimFile.parentFile.mkdirs()
+        shimFile.writeText("stub")
+        val cmdProot = runner.buildLaunchCommand(baseProfile, File(tempDir, "runtime/session-proot"))
+        val envProot = cmdProot.arguments.filter { it.contains("=") }
+        assertTrue(
+            envProot.none { it.startsWith("LD_PRELOAD=") && it.contains("libtva_drm_shim_wayland.so") }
+        )
+    }
+
+    @Test
     fun testCustomCommandExecution() {
         val profile = StackProfile.defaultArchXiaomiPad8()
         val sessionRuntimeDir = File(tempDir, "runtime/session-cust")

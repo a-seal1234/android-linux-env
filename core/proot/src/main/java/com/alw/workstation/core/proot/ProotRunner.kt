@@ -314,6 +314,29 @@ class ProotRunner(
             env.putAll(contributor.extraEnvVars(profile, dirs))
         }
 
+        // TASK-054: termuxva libdrm interposer for isolated PRoot app spawns (TASK-040).
+        // The alw-app-exec wrappers (e.g. FIREFOX_SHIM) export LD_PRELOAD themselves, but
+        // ProotAppLauncher rebuilds the environment via `/usr/bin/env -i` from
+        // EnvironmentGenerator only — the wrapper's preload is lost, so the guest
+        // libdrm/VA-API path cannot reach the host termux-va AMediaCodec daemon and apps
+        // report "Failed to get DRM display" (about:support Hardware Decoding unsupported).
+        // Mirrors the LdFastRunner TASK-048 Phase-4 wiring; the guest-visible path is used
+        // because the isolated process runs under PRoot. Crash isolation is unaffected.
+        if (profile.executionBackend == StackProfile.ExecutionBackend.LD_FAST &&
+            profile.gpu.driverMode == StackProfile.DriverMode.FREEDRENO_KGSL
+        ) {
+            val tvaShimGuestPath = "/usr/lib/libtva_drm_shim_wayland.so"
+            if (File(rootfsDir, tvaShimGuestPath.removePrefix("/")).isFile) {
+                val currentPreload = env["LD_PRELOAD"]
+                    ?.split(":")
+                    ?.filter { it.isNotBlank() }
+                    ?: emptyList()
+                if (!currentPreload.contains(tvaShimGuestPath)) {
+                    env["LD_PRELOAD"] = (currentPreload + tvaShimGuestPath).joinToString(":")
+                }
+            }
+        }
+
         args.add("/usr/bin/env")
         args.add("-i")
         for ((k, v) in env) {
