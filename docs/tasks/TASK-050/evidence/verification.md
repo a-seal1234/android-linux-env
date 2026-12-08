@@ -55,6 +55,12 @@ can fix them.
 - Probe-environment kitty runs exit immediately (`RC=0`) regardless of shim
   version; the probe env differs from the session env (wayland socket target,
   dbus/systemd bus). Both observations are recorded, not diagnosed further.
+- 2026-12-08 19:24 fresh-session plain `kitty` dispatch: the Hyprland socket
+  stopped answering ~2 min later and **the whole session died** (no Hyprland
+  process; app back on the dashboard). Logcat had already rotated past the
+  event, so the crash cause is unrecovered; the correlation (dispatch →
+  session loss) is recorded. Reinforces the follow-up: the kitty startup path
+  under LD_FAST is session-destabilizing, not merely slow.
 - Consequence: AC-01/AC-02/AC-04 cannot be touch-demonstrated in a live kitty
   window until the kitty startup crash under LD_FAST is fixed. That defect is
   outside the four AC chains (pacman syscall chain, PTY job-control hooks,

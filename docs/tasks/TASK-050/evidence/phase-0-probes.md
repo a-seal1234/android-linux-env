@@ -122,4 +122,7 @@ between dispatches (control dispatch bypassing the shim also failed). Suspects:
 GPU/EGL init retries under the freedreno shim and/or session resource pressure.
 Not an AC-01..04 failure mode (pacman/PTY/DT_NEEDED/CWD chains are independent
 of window mapping) but it blocks touch-driven live-terminal demos; tracked here
-so it is not mistaken for a TASK-050 regression.
+so it is not mistaken for a TASK-050 regression. A 19:24 plain `kitty` dispatch
+on the fresh 19:02 session was followed by total session loss (Hyprland gone,
+dashboard back) ~2 min later — the startup path is session-destabilizing, not
+just slow (details in verification.md).
