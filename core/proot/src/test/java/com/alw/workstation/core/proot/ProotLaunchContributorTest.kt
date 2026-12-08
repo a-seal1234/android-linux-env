@@ -168,6 +168,9 @@ class ProotLaunchContributorTest {
         assertEquals("1", env["MOZ_DISABLE_SOCKET_PROCESS_SANDBOX"])
         assertEquals("1", env["QTWEBENGINE_DISABLE_SANDBOX"])
         assertEquals("wayland", env["ELECTRON_OZONE_PLATFORM_HINT"])
+        // TASK-054: mirror FIREFOX_SHIM exports the isolated spawn's env -i would drop.
+        assertEquals("1", env["MOZ_WAYLAND_USE_EGL"])
+        assertEquals("1", env["MOZ_X11_EGL"])
 
         val binds = contributor.extraBindMounts(profile, rootfsDir, dirs)
         assertEquals(1, binds.size)

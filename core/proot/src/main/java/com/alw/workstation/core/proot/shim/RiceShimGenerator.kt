@@ -524,9 +524,13 @@ case "$binaryName" in
         ;;
 esac
 
-# TASK-040: Delegate to alw-app-exec for crash isolation if ALW_ISOLATED is not set
+# TASK-040: Delegate to alw-app-exec for crash isolation if ALW_ISOLATED is not set.
+# TASK-054: Do NOT export ALW_ISOLATED here — alw-app-exec's app_spawn socket gate
+# requires ALW_ISOLATED to be UNSET, and ProotAppLauncher already injects
+# ALW_ISOLATED=1 inside the isolated spawn's env to stop recursive delegation.
+# Exporting it here silently disabled app_spawn and dropped every wrapped app
+# into the direct-exec fallback (no isolation, no PRoot domain).
 if [ -z "${'$'}ALW_ISOLATED" ] && [ -x /usr/local/bin/alw-app-exec ]; then
-    export ALW_ISOLATED=1
     exec /usr/local/bin/alw-app-exec "${'$'}REAL_BIN" ${'$'}EXTRA_ARGS "${'$'}@"
 fi
 
@@ -1023,7 +1027,11 @@ else
     SHIM="/usr/lib/libtva_drm_shim_wayland.so"
 fi
 if [ -f "${'$'}SHIM" ]; then
-    case "${'$'}{LD_PRELOAD:-}:" in
+    # Colon-pad BOTH ends (TASK-054): the pattern must also match an entry at the
+    # HEAD of the list. The isolated PROOT spawn preloads the guest-path shim via
+    # ProotRunner (LD_PRELOAD="/usr/lib/libtva_drm_shim_wayland.so"); without the
+    # leading colon the re-export duplicated the entry.
+    case ":${'$'}{LD_PRELOAD:-}:" in
         *:"${'$'}SHIM":*) ;;
         *)
             if [ -n "${'$'}LD_PRELOAD" ]; then
@@ -1052,9 +1060,13 @@ if [ ! -w /dev/shm ] 2>/dev/null; then
     echo "alw-firefox: /dev/shm is not writable; Firefox will abort (SIGBUS)" >&2
 fi
 
-# TASK-040: Delegate to alw-app-exec for crash isolation if ALW_ISOLATED is not set
+# TASK-040: Delegate to alw-app-exec for crash isolation if ALW_ISOLATED is not set.
+# TASK-054: Do NOT export ALW_ISOLATED here — alw-app-exec's app_spawn socket gate
+# requires ALW_ISOLATED to be UNSET, and ProotAppLauncher already injects
+# ALW_ISOLATED=1 inside the isolated spawn's env to stop recursive delegation.
+# Exporting it here silently disabled app_spawn and dropped every wrapped app
+# into the direct-exec fallback (no isolation, no PRoot domain).
 if [ -z "${'$'}ALW_ISOLATED" ] && [ -x /usr/local/bin/alw-app-exec ]; then
-    export ALW_ISOLATED=1
     exec /usr/local/bin/alw-app-exec "${'$'}BIN" "${'$'}@"
 fi
 

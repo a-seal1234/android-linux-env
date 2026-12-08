@@ -51,7 +51,11 @@ class SandboxIsolationContributor(
             "MOZ_DISABLE_GMP_SANDBOX" to "1",
             "MOZ_DISABLE_SOCKET_PROCESS_SANDBOX" to "1",
             "QTWEBENGINE_DISABLE_SANDBOX" to "1",
-            "ELECTRON_OZONE_PLATFORM_HINT" to "wayland"
+            "ELECTRON_OZONE_PLATFORM_HINT" to "wayland",
+            // TASK-054: mirror the FIREFOX_SHIM exports that the isolated spawn's
+            // fresh env (env -i) would otherwise drop. Inert for non-Firefox apps.
+            "MOZ_WAYLAND_USE_EGL" to "1",
+            "MOZ_X11_EGL" to "1"
         )
     }
 

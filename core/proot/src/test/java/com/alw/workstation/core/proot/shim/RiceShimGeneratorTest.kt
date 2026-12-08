@@ -307,6 +307,10 @@ class RiceShimGeneratorTest {
         assertTrue(content.contains("ALW_ISOLATED"))
         assertTrue(content.contains("--no-sandbox"))
         assertTrue(content.contains("--disable-dev-shm-usage"))
+        // TASK-054 regression guard: the wrapper must NOT export ALW_ISOLATED before
+        // delegating — alw-app-exec's app_spawn socket gate requires it unset, and
+        // ProotAppLauncher injects ALW_ISOLATED=1 inside the isolated spawn itself.
+        assertFalse(content.contains("export ALW_ISOLATED=1"))
     }
 
     @Test
@@ -315,6 +319,8 @@ class RiceShimGeneratorTest {
         assertTrue(content.contains("/usr/local/bin/alw-app-exec"))
         assertTrue(content.contains("ALW_ISOLATED"))
         assertTrue(content.contains("MOZ_DISABLE_CONTENT_SANDBOX=1"))
+        // TASK-054 regression guard (see testChromiumWrapperDelegatesToAlwAppExec).
+        assertFalse(content.contains("export ALW_ISOLATED=1"))
     }
 
     /**
@@ -338,6 +344,10 @@ class RiceShimGeneratorTest {
         // Idempotent: only append when the file exists and is not already present.
         assertTrue(content.contains("-f"))
         assertTrue(content.contains("LD_PRELOAD"))
+        // TASK-054: the dedup case must colon-pad BOTH ends so a shim entry at the
+        // HEAD of LD_PRELOAD (as preloaded by ProotRunner in isolated spawns) also
+        // matches and is not duplicated.
+        assertTrue(content.contains("case \":\${LD_PRELOAD:-}:\" in"))
         // Scoped to Firefox only: the renderer env shim must NOT carry the tva shim.
         assertFalse(RiceShimGenerator.RENDERER_ENV_SHIM.contains("libtva_drm_shim_wayland.so"))
         assertFalse(RiceShimGenerator.NOSANDBOX_ENV_SHIM.contains("libtva_drm_shim_wayland.so"))
