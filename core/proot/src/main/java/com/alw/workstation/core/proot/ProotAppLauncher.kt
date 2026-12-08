@@ -31,6 +31,25 @@ class ProotAppLauncher(
         val runtimeDir = runtimeDirProvider()
             ?: return Result.failure(IllegalStateException("No active runtime dir"))
 
+        // TASK-054: PRoot app_spawn isolation is strictly for ExecutionBackend.PROOT
+        // profiles. Under an LD_FAST session the guest alw-app-exec shim already
+        // bypasses app_spawn (ALW_LD_FAST_ACTIVE socket gate); this guard covers
+        // stale guest shims — refusing the PRoot spawn makes the shim fall through
+        // to its alw-gui-run direct-exec fallback, keeping the app on LD_FAST.
+        if (profile.executionBackend != StackProfile.ExecutionBackend.PROOT) {
+            Log.i(
+                TAG,
+                "app_spawn refused for backend ${profile.executionBackend}: " +
+                    "PRoot isolation is PROOT-only; app stays on LD_FAST via alw-gui-run"
+            )
+            return Result.failure(
+                IllegalStateException(
+                    "app_spawn isolation is PROOT-only (active backend ${profile.executionBackend}); " +
+                        "the app runs in-session under LD_FAST via alw-gui-run"
+                )
+            )
+        }
+
         return try {
             val launchCmd = runner.buildLaunchCommand(
                 profile = profile,

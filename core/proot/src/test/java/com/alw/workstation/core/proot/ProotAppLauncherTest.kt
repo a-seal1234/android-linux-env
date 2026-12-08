@@ -2,6 +2,7 @@ package com.alw.workstation.core.proot
 
 import com.alw.workstation.core.session.model.StackProfile
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Rule
@@ -62,6 +63,36 @@ class ProotAppLauncherTest {
         assertTrue("Arguments should contain the target binary", cmd?.arguments?.contains("/usr/bin/code") == true)
         assertTrue("Arguments should contain custom args", cmd?.arguments?.contains("--no-sandbox") == true)
         assertTrue("Arguments should contain custom args", cmd?.arguments?.contains("--disable-gpu") == true)
+    }
+
+    @Test
+    fun testSpawnAppRefusedUnderLdFastBackend() {
+        // TASK-054: PRoot app_spawn isolation is strictly for
+        // ExecutionBackend.PROOT profiles. An LD_FAST session must never drag
+        // wrapped desktop apps into a slow PRoot domain: the refusal makes the
+        // guest alw-app-exec shim fall through to its alw-gui-run direct-exec
+        // fallback (the app stays on the LD_FAST path).
+        var spawned = false
+        val failingProcessManager = object : ProotProcessManager() {
+            override fun startProcess(
+                command: ProotRunner.LaunchCommand,
+                listener: ProcessListener?
+            ): ManagedProcess {
+                spawned = true
+                throw IllegalStateException("no PRoot process may spawn under LD_FAST")
+            }
+        }
+        val ldFastProfile = profile.copy(executionBackend = StackProfile.ExecutionBackend.LD_FAST)
+        val launcher = ProotAppLauncher(
+            runner = runner,
+            processManager = failingProcessManager,
+            profileProvider = { ldFastProfile },
+            runtimeDirProvider = { runtimeDir }
+        )
+
+        val result = launcher.spawnApp("/usr/lib/firefox/firefox", listOf("--wayland"))
+        assertTrue("spawnApp must refuse under LD_FAST", result.isFailure)
+        assertFalse("no PRoot process may be spawned under LD_FAST", spawned)
     }
 
     @Test

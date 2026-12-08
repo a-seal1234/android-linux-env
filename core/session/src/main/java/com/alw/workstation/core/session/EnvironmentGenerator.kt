@@ -8,6 +8,30 @@ import java.io.File
  */
 object EnvironmentGenerator {
 
+    /**
+     * Rootfs-packaged Turnip ICD (mesa-vulkan-freedreno), present in every
+     * provisioned Arch rootfs alongside /usr/lib/libvulkan_freedreno.so.
+     * TASK-054: fallback ICD for backends without the shared driver store
+     * bind-mount (LD_FAST).
+     */
+    const val PACKAGED_FREEDRENO_ICD = "/usr/share/vulkan/icd.d/freedreno_icd.aarch64.json"
+
+    /**
+     * TASK-054: Vulkan ICD selection. The shared Turnip store
+     * (/opt/drivers/turnip/active) is bind-mounted only on the PROOT path
+     * (ProotRunner §7); under LD_FAST the rootfs directory is empty (verified
+     * on-device 2026-12-08), so exporting VK_ICD_FILENAMES/VK_DRIVER_FILES
+     * there leaves every Vulkan app with a dangling ICD declaration. LD_FAST
+     * sessions point at the rootfs-packaged freedreno ICD instead; LdFastRunner
+     * validates the file's existence against the rootfs at launch time.
+     */
+    private fun vulkanIcdPath(profile: StackProfile, storePath: String): String =
+        if (profile.executionBackend == StackProfile.ExecutionBackend.LD_FAST) {
+            PACKAGED_FREEDRENO_ICD
+        } else {
+            storePath
+        }
+
     fun generateEnvironment(profile: StackProfile, runtimeDir: File): Map<String, String> {
         val env = mutableMapOf<String, String>()
 
@@ -89,7 +113,7 @@ object EnvironmentGenerator {
         // 5. GPU driver acceleration environment
         when (profile.gpu.driverMode) {
             StackProfile.DriverMode.TURNIP_KGSL, StackProfile.DriverMode.TURNIP_ZINK -> {
-                val icdPath = "/opt/drivers/turnip/active/freedreno_icd.aarch64.json"
+                val icdPath = vulkanIcdPath(profile, "/opt/drivers/turnip/active/freedreno_icd.aarch64.json")
                 env["VK_ICD_FILENAMES"] = icdPath
                 env["VK_DRIVER_FILES"] = icdPath
                 env["MESA_LOADER_DRIVER_OVERRIDE"] = "zink"
@@ -99,7 +123,9 @@ object EnvironmentGenerator {
                 env["MESA_GL_VERSION_OVERRIDE"] = "4.6"
             }
             StackProfile.DriverMode.ADRENO_PROPRIETARY_ZINK -> {
-                val icdPath = "/opt/drivers/turnip/active/adreno_icd.aarch64.json"
+                // TASK-054: under LD_FAST the adreno store is equally unmounted;
+                // the packaged freedreno ICD is the only existing Turnip ICD.
+                val icdPath = vulkanIcdPath(profile, "/opt/drivers/turnip/active/adreno_icd.aarch64.json")
                 env["VK_ICD_FILENAMES"] = icdPath
                 env["VK_DRIVER_FILES"] = icdPath
                 env["MESA_LOADER_DRIVER_OVERRIDE"] = "zink"
@@ -109,7 +135,7 @@ object EnvironmentGenerator {
                 // Direct GL/GLES on the Adreno via Mesa's freedreno Gallium driver: no
                 // Vulkan, hence no Zink WSI/explicit-sync fence path. Turnip stays
                 // exported so Vulkan applications keep working.
-                val icdPath = "/opt/drivers/turnip/active/freedreno_icd.aarch64.json"
+                val icdPath = vulkanIcdPath(profile, "/opt/drivers/turnip/active/freedreno_icd.aarch64.json")
                 env["VK_ICD_FILENAMES"] = icdPath
                 env["VK_DRIVER_FILES"] = icdPath
                 env["MESA_LOADER_DRIVER_OVERRIDE"] = "kgsl"
@@ -213,7 +239,7 @@ object EnvironmentGenerator {
         when (profile.gpu.driverMode) {
             StackProfile.DriverMode.TURNIP_KGSL, StackProfile.DriverMode.TURNIP_ZINK -> {
                 // Installed by mesa-vulkan-freedreno inside the guest rootfs.
-                val packagedIcd = "/usr/share/vulkan/icd.d/freedreno_icd.aarch64.json"
+                val packagedIcd = PACKAGED_FREEDRENO_ICD
                 env["VK_ICD_FILENAMES"] = packagedIcd
                 env["VK_DRIVER_FILES"] = packagedIcd
                 env["TU_DEBUG"] = env["TU_DEBUG"] ?: "noconform,noubwc"

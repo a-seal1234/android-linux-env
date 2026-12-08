@@ -542,6 +542,14 @@ exec "${'$'}REAL_BIN" ${'$'}EXTRA_ARGS "${'$'}@"
 # Requests the Android host service to spawn the target command in a dedicated,
 # isolated PRoot instance with its own independent ptrace domain.
 # This prevents application crashes or seccomp panics from bringing down Hyprland.
+#
+# TASK-054: PRoot app_spawn isolation is strictly for ExecutionBackend.PROOT
+# profiles. Under an LD_FAST session (ALW_LD_FAST_ACTIVE=1) the socket gate
+# stays closed and the app falls through to alw-gui-run: it then execs inside
+# the current session tree, where the inherited libvfs_preload.so + ld_fast
+# router keep it on the fast LD_FAST path instead of dragging it into a slow
+# PRoot domain. ProotAppLauncher enforces the same rule host-side (stale
+# guest shims get an explicit refusal and the same alw-gui-run fallback).
 SOCK="${'$'}{XDG_RUNTIME_DIR:-/tmp/rt}/alw-host.sock"
 
 if [ -z "${'$'}1" ]; then
@@ -549,7 +557,7 @@ if [ -z "${'$'}1" ]; then
     exit 1
 fi
 
-if [ -S "${'$'}SOCK" ] && [ -z "${'$'}ALW_ISOLATED" ]; then
+if [ -S "${'$'}SOCK" ] && [ -z "${'$'}ALW_ISOLATED" ] && [ -z "${'$'}ALW_LD_FAST_ACTIVE" ]; then
     RESP="${'$'}(python3 - "${'$'}SOCK" "${'$'}@" <<'ALWPY'
 import socket, sys
 path = sys.argv[1]
@@ -582,7 +590,9 @@ ALWPY
     fi
 fi
 
-# Fallback: run directly in the current session
+# Fallback: run directly in the current session. PROOT: no host bridge or
+# isolation gate hit. LD_FAST: wrapped desktop apps stay on the ld_fast router
+# (TASK-054 — PRoot app_spawn isolation is PROOT-only).
 exec alw-gui-run "${'$'}@"
 """
 

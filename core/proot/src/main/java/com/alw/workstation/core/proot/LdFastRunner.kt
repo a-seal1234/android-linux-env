@@ -126,6 +126,14 @@ class LdFastRunner(
             env.putAll(contributor.extraEnvVars(profile, dirs))
         }
 
+        // TASK-054: the exported Vulkan ICD must exist in the rootfs. LD_FAST has
+        // no /opt/drivers/turnip bind-mount (PROOT-only); EnvironmentGenerator
+        // already redirects LD_FAST sessions to the packaged ICD, but if even
+        // that file is missing on a bare rootfs, drop the declaration so the
+        // Vulkan loader falls back to its default ICD discovery instead of
+        // failing on a dangling path.
+        sanitizeVulkanIcdEnv(env, rootfsDir)
+
         // Resolve target command
         val execCmd = when {
             customExecCommand != null -> customExecCommand
@@ -247,6 +255,25 @@ class LdFastRunner(
             environment = env,
             workingDir = rootfsDir
         )
+    }
+
+    /**
+     * TASK-054: drop or redirect a dangling VK_ICD_FILENAMES/VK_DRIVER_FILES
+     * declaration. The env carries guest-visible paths; existence is validated
+     * against [rootfsDir] (the host root the LD_FAST guest VFS exposes).
+     */
+    private fun sanitizeVulkanIcdEnv(env: MutableMap<String, String>, rootfsDir: File) {
+        val icd = env["VK_ICD_FILENAMES"] ?: return
+        fun exists(guestPath: String) = File(rootfsDir, guestPath.removePrefix("/")).isFile
+        val fallback = EnvironmentGenerator.PACKAGED_FREEDRENO_ICD
+        if (exists(icd)) return
+        if (fallback != icd && exists(fallback)) {
+            env["VK_ICD_FILENAMES"] = fallback
+            env["VK_DRIVER_FILES"] = fallback
+        } else {
+            env.remove("VK_ICD_FILENAMES")
+            env.remove("VK_DRIVER_FILES")
+        }
     }
 
     private fun resolveLibraryPaths(rootfsDir: File): String {

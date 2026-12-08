@@ -301,6 +301,25 @@ class RiceShimGeneratorTest {
     }
 
     @Test
+    fun testAlwAppExecShimBypassesAppSpawnUnderLdFast() {
+        // TASK-054: PRoot app_spawn isolation is strictly for
+        // ExecutionBackend.PROOT profiles. Under LD_FAST (ALW_LD_FAST_ACTIVE=1)
+        // the socket gate must stay closed so wrapped desktop apps fall through
+        // to alw-gui-run and exec inside the current LD_FAST session instead of
+        // being dragged into a slow PRoot domain.
+        val content = RiceShimGenerator.ALW_APP_EXEC_SHIM
+        assertTrue(content.contains("[ -z \"\$ALW_LD_FAST_ACTIVE\" ]"))
+        // The gate must combine all three conditions on one line.
+        assertTrue(
+            content.contains(
+                "[ -S \"\$SOCK\" ] && [ -z \"\$ALW_ISOLATED\" ] && [ -z \"\$ALW_LD_FAST_ACTIVE\" ]"
+            )
+        )
+        // Fallback remains the in-session direct exec.
+        assertTrue(content.contains("exec alw-gui-run \"$@\""))
+    }
+
+    @Test
     fun testChromiumWrapperDelegatesToAlwAppExec() {
         val content = RiceShimGenerator.generateChromiumWrapper("code")
         assertTrue(content.contains("/usr/local/bin/alw-app-exec"))

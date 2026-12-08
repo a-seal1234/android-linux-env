@@ -114,6 +114,48 @@ class LdFastRunnerTest {
     }
 
     @Test
+    fun vulkanIcdRedirectedToPackagedIcdAndValidatedAgainstRootfs() {
+        // TASK-054: LD_FAST has no /opt/drivers/turnip bind-mount (PROOT-only).
+        // EnvironmentGenerator redirects the ICD declaration to the packaged
+        // freedreno ICD; the runner validates it against the rootfs: present →
+        // keep; absent everywhere → drop the dangling declaration.
+        val filesDir = tempFolder.newFolder("files-icd")
+        val nativeLibDir = tempFolder.newFolder("nativeLibs-icd")
+        val dirs = RuntimeDirectories(filesDir = filesDir, nativeLibDir = nativeLibDir.absolutePath)
+        val profile = StackProfile.defaultArchXiaomiPad8().copy(
+            executionBackend = StackProfile.ExecutionBackend.LD_FAST
+        )
+        val rootfsDir = dirs.getRootfsDir(profile.distro.rootfsId).apply { mkdirs() }
+        val sessionRuntimeDir = File(dirs.fakefsBaseDir, "tmp/rt")
+
+        // Case A: packaged ICD present in the rootfs -> declaration kept.
+        File(rootfsDir, "usr/share/vulkan/icd.d/freedreno_icd.aarch64.json").apply {
+            parentFile.mkdirs()
+            writeText("{}")
+        }
+        val runner = LdFastRunner(dirs = dirs, kgslNodeChecker = { true })
+        val cmd = runner.buildLaunchCommand(profile, sessionRuntimeDir)
+        assertEquals(
+            "/usr/share/vulkan/icd.d/freedreno_icd.aarch64.json",
+            cmd.environment["VK_ICD_FILENAMES"]
+        )
+        assertEquals(
+            "/usr/share/vulkan/icd.d/freedreno_icd.aarch64.json",
+            cmd.environment["VK_DRIVER_FILES"]
+        )
+
+        // Case B: no ICD file anywhere in the rootfs -> dangling declaration dropped.
+        val filesDirB = tempFolder.newFolder("files-icd-missing")
+        val nativeLibDirB = tempFolder.newFolder("nativeLibs-icd-missing")
+        val dirsB = RuntimeDirectories(filesDir = filesDirB, nativeLibDir = nativeLibDirB.absolutePath)
+        dirsB.getRootfsDir(profile.distro.rootfsId).apply { mkdirs() }
+        val runnerB = LdFastRunner(dirs = dirsB, kgslNodeChecker = { true })
+        val cmdB = runnerB.buildLaunchCommand(profile, sessionRuntimeDir)
+        assertFalse(cmdB.environment.containsKey("VK_ICD_FILENAMES"))
+        assertFalse(cmdB.environment.containsKey("VK_DRIVER_FILES"))
+    }
+
+    @Test
     fun tvaShimNotAppendedToLdPreloadWhenFileMissing() {
         // The shim must only be preloaded when libtva_drm_shim_wayland.so exists
         // on disk; LD_FAST apps must still launch without it.

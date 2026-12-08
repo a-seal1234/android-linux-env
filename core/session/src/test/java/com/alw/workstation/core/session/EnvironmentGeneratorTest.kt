@@ -212,6 +212,32 @@ class EnvironmentGeneratorTest {
     }
 
     @Test
+    fun testLdFastFreedrenoUsesPackagedIcdInsteadOfTurnipStore() {
+        // TASK-054: /opt/drivers/turnip/active is bind-mounted only on the PROOT
+        // path; under LD_FAST the rootfs directory is empty (verified on-device
+        // 2026-12-08), so the dangling /opt ICD declaration must be replaced
+        // with the rootfs-packaged freedreno ICD (present alongside
+        // /usr/lib/libvulkan_freedreno.so).
+        val base = StackProfile.defaultArchXiaomiPad8()
+        val profile = base.copy(executionBackend = StackProfile.ExecutionBackend.LD_FAST)
+        val env = EnvironmentGenerator.generateEnvironment(profile, File("/tmp/runtime-icd-ldfast"))
+
+        assertEquals("/usr/share/vulkan/icd.d/freedreno_icd.aarch64.json", env["VK_ICD_FILENAMES"])
+        assertEquals("/usr/share/vulkan/icd.d/freedreno_icd.aarch64.json", env["VK_DRIVER_FILES"])
+    }
+
+    @Test
+    fun testProotFreedrenoKeepsTurnipStoreIcd() {
+        // The PROOT path bind-mounts the shared driver store: the /opt ICD
+        // declaration stays (zero regression on the shipped default backend).
+        val env = EnvironmentGenerator.generateEnvironment(
+            StackProfile.defaultArchXiaomiPad8(), File("/tmp/runtime-icd-proot")
+        )
+        assertEquals("/opt/drivers/turnip/active/freedreno_icd.aarch64.json", env["VK_ICD_FILENAMES"])
+        assertEquals("/opt/drivers/turnip/active/freedreno_icd.aarch64.json", env["VK_DRIVER_FILES"])
+    }
+
+    @Test
     fun testTermuxVaCodecBridgeEnvForLdFastKgsl() {
         // TASK-048: LD_FAST + FREEDRENO_KGSL sessions export the termux-va
         // variables so the guest Mesa tva megadriver reaches the host daemon.
