@@ -16,6 +16,25 @@ bool g_initialized = false;
 pthread_mutex_t g_init_lock = PTHREAD_MUTEX_INITIALIZER;
 __thread bool g_in_init = false;
 
+/* TASK-054: /data/user/0 and /data/data are the same tree (the former is a
+ * symlink to the latter). The app exports ALW_LD_FAST_* with the /data/user/0
+ * spelling, but glibc's realpath() resolves symlinks and returns /data/data —
+ * so reverse_translate_path() must match both spellings or host paths leak
+ * into the guest as "virtual" paths (Hyprland's -c canonical check then
+ * stats <rootfs>/data/data/... -> ENOENT -> "not a regular file"). */
+static void alw_alt_app_spelling(const char *path, char *alt, size_t bufsz) {
+    if (strncmp(path, "/data/user/0", 12) == 0) {
+        snprintf(alt, bufsz, "/data/data%s", path + 12);
+    } else if (strncmp(path, "/data/data", 10) == 0) {
+        snprintf(alt, bufsz, "/data/user/0%s", path + 10);
+    } else {
+        alt[0] = '\0';
+    }
+}
+
+static char g_profile_root_alt[PATH_MAX];
+static char g_fakefs_root_alt[PATH_MAX];
+
 
 /* Original libc function pointers */
 long (*real_syscall)(long, ...) = NULL;
@@ -343,6 +362,10 @@ void vfs_preload_init(void) {
         strip_trailing_slash(g_fakefs_root);
     }
 
+    /* TASK-054: cache alternate app-tree spellings for reverse_translate_path */
+    alw_alt_app_spelling(g_profile_root, g_profile_root_alt, sizeof(g_profile_root_alt));
+    alw_alt_app_spelling(g_fakefs_root, g_fakefs_root_alt, sizeof(g_fakefs_root_alt));
+
     const char *rt = getenv("ALW_LD_FAST_RUNTIME");
     if (rt && rt[0]) {
         snprintf(g_runtime_dir, sizeof(g_runtime_dir), "%s", rt);
@@ -417,6 +440,37 @@ void vfs_preload_init(void) {
                     snprintf(tmp_buf, sizeof(tmp_buf), "%s%s", g_fakefs_root, proc_nodes[i]);
                     add_mount(proc_nodes[i], tmp_buf, MOUNT_REWRITE);
                 }
+            }
+
+            /* TASK-054: PCI-less SoC — /proc/bus/pci/devices is root-owned and
+             * EACCES for the app domain, which makes gfxtest's get_pci_status
+             * pre-check abort ("pcilib: Cannot open /proc/bus/pci/devices" ->
+             * exit 1 -> FEATURE_FAILURE_GLXTEST_FAILED -> gfxVars blocklists
+             * HW decode) BEFORE any EGL/DRM probe. Rewrite /proc/bus/pci to
+             * the staged FakeFS dir (empty world-readable devices file, 0444)
+             * so the pre-check sees "no PCI bus" gracefully instead. The
+             * longest-prefix match (cmp_mount_desc) beats the /proc
+             * MOUNT_PASSTHROUGH entry registered below. Conditional on the
+             * host node being unreadable, mirroring the synthetic proc nodes. */
+            if (raw_syscall6(SYS_faccessat, AT_FDCWD, (long)"/proc/bus/pci/devices", R_OK, 0, 0, 0) != 0) {
+                char pci_dir[PATH_MAX], pci_dev[PATH_MAX];
+                snprintf(pci_dir, sizeof(pci_dir), "%s/proc", g_fakefs_root);
+                raw_syscall6(SYS_mkdirat, AT_FDCWD, (long)pci_dir, 0755, 0, 0, 0);
+                snprintf(pci_dir, sizeof(pci_dir), "%s/proc/bus", g_fakefs_root);
+                raw_syscall6(SYS_mkdirat, AT_FDCWD, (long)pci_dir, 0755, 0, 0, 0);
+                snprintf(pci_dir, sizeof(pci_dir), "%s/proc/bus/pci", g_fakefs_root);
+                raw_syscall6(SYS_mkdirat, AT_FDCWD, (long)pci_dir, 0755, 0, 0, 0);
+                snprintf(pci_dev, sizeof(pci_dev), "%s/proc/bus/pci/devices", g_fakefs_root);
+                if (raw_syscall6(SYS_faccessat, AT_FDCWD, (long)pci_dev, F_OK, 0, 0, 0) != 0) {
+                    int pfd = (int)raw_syscall6(SYS_openat, AT_FDCWD, (long)pci_dev,
+                                               O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0444, 0, 0);
+                    if (pfd >= 0) {
+                        raw_syscall6(SYS_close, pfd, 0, 0, 0, 0, 0);
+                    }
+                }
+                raw_syscall6(SYS_fchmodat, AT_FDCWD, (long)pci_dev, 0444, 0, 0, 0);
+                snprintf(tmp_buf, sizeof(tmp_buf), "%s/proc/bus/pci", g_fakefs_root);
+                add_mount("/proc/bus/pci", tmp_buf, MOUNT_REWRITE);
             }
 
             /* Virtual DRI directory (listable /dev/dri) */
@@ -605,6 +659,18 @@ void reverse_translate_path(const char *host_path, char *out, size_t outsz) {
             snprintf(out, outsz, "%s", rest[0] ? rest : "/");
             return;
         }
+    }
+    /* TASK-054: alternate-spelling retry (/data/data <-> /data/user/0). */
+    if (g_profile_root_alt[0] && prefix_match(host_path, g_profile_root_alt, strlen(g_profile_root_alt))) {
+        const char *rest = host_path + strlen(g_profile_root_alt);
+        snprintf(out, outsz, "%s", rest[0] ? rest : "/");
+        return;
+    }
+    if (g_fakefs_root_alt[0] &&
+        prefix_match(host_path, g_fakefs_root_alt, strlen(g_fakefs_root_alt))) {
+        const char *rest = host_path + strlen(g_fakefs_root_alt);
+        snprintf(out, outsz, "%s", rest[0] ? rest : "/");
+        return;
     }
     snprintf(out, outsz, "%s", host_path);
 }

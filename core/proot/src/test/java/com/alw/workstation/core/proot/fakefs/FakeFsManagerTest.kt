@@ -81,6 +81,12 @@ class FakeFsManagerTest {
 
         assertTrue("proc/version must exist", manager.procVersion.isFile)
         assertTrue(manager.procVersion.readText().contains("Linux version 6.6.0-alw-proot-aarch64"))
+
+        // TASK-054: staged PCI-less SoC overlay (empty world-readable devices)
+        assertTrue("proc/bus/pci must exist", manager.procBusPciDir.isDirectory)
+        assertTrue("proc/bus/pci/devices must exist", manager.procBusPciDevices.isFile)
+        assertEquals("", manager.procBusPciDevices.readText())
+        assertTrue("proc/bus/pci/devices must be readable", manager.procBusPciDevices.canRead())
     }
 
     @Test
@@ -101,6 +107,8 @@ class FakeFsManagerTest {
         assertTrue(guestPaths.contains("/proc/uptime"))
         assertTrue(guestPaths.contains("/proc/loadavg"))
         assertTrue(guestPaths.contains("/proc/version"))
+        // TASK-054: unreadable host PCI node -> staged overlay is bound
+        assertTrue(guestPaths.contains("/proc/bus/pci"))
     }
 
     @Test
@@ -123,6 +131,8 @@ class FakeFsManagerTest {
         assertFalse(guestPaths.contains("/proc/uptime"))
         assertFalse(guestPaths.contains("/proc/loadavg"))
         assertFalse(guestPaths.contains("/proc/version"))
+        // TASK-054: readable host PCI node -> real data must flow through
+        assertFalse(guestPaths.contains("/proc/bus/pci"))
     }
 
     @Test

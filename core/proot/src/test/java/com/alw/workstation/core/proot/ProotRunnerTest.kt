@@ -129,6 +129,8 @@ class ProotRunnerTest {
         assertTrue(cmd.arguments.any { it.endsWith(":/proc/uptime") })
         assertTrue(cmd.arguments.any { it.endsWith(":/proc/loadavg") })
         assertTrue(cmd.arguments.any { it.endsWith(":/proc/version") })
+        // TASK-054: isolated PRoot spawns get the PCI-less SoC overlay too
+        assertTrue(cmd.arguments.any { it.endsWith(":/proc/bus/pci") })
     }
 
     @Test

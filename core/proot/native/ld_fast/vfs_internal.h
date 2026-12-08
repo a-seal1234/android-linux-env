@@ -52,7 +52,13 @@
  * Configuration & In-Memory Prefix Mount Table
  * ============================================================================ */
 
-#define MAX_MOUNTS 32
+/* TASK-054: 32 was one short — the LD_FAST overlay registers ~36 entries on
+ * this device (runtime sockets, FakeFS overlays, conditional synthetic /proc
+ * nodes, /proc/bus/pci, /dev/dri, /sys overlays + the passthrough tail), so
+ * the /data, /system, /vendor and /apex passthrough entries were silently
+ * dropped and host /data/... paths got rootfs-prefixed (ENOENT). 64 leaves
+ * headroom. */
+#define MAX_MOUNTS 64
 
 typedef enum {
     MOUNT_REWRITE = 0,

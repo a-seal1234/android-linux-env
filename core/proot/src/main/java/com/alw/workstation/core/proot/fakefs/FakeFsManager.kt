@@ -63,6 +63,16 @@ class FakeFsManager(
     val procLoadavg: File get() = File(baseDir, "proc/loadavg")
     val procVersion: File get() = File(baseDir, "proc/version")
 
+    // TASK-054: PCI-less SoC — staged /proc/bus/pci overlay. The host
+    // /proc/bus/pci/devices node is root-owned (EACCES in the app domain),
+    // which aborts Firefox's gfxtest get_pci_status pre-check before any
+    // EGL probe (FEATURE_FAILURE_GLXTEST_FAILED -> gfxVars blocklists HW
+    // decode). Staged as an empty world-readable file (0444) and bound over
+    // /proc/bus/pci only when the host node is unreadable; the LD_FAST
+    // counterpart is the /proc/bus/pci MOUNT_REWRITE in vfs_core.c.
+    val procBusPciDir: File get() = File(baseDir, "proc/bus/pci")
+    val procBusPciDevices: File get() = File(procBusPciDir, "devices")
+
     // TASK-025: fake sysfs trees consumed by rice battery/backlight modules.
     val sysPowerSupplyDir: File get() = File(baseDir, "sys/class/power_supply/BAT0")
     val sysBacklightDir: File get() = File(baseDir, "sys/class/backlight/alw_backlight")
@@ -154,6 +164,23 @@ class FakeFsManager(
         procUptime.writeText(generateSyntheticUptime())
         procLoadavg.writeText("0.10 0.08 0.05 1/250 1000\n")
         procVersion.writeText("Linux version 6.6.0-alw-proot-aarch64 (antigravity@alw-workstation) (gcc version 14.2.1 20240910 (GCC)) #1 SMP PREEMPT Sun Nov 15 20:00:00 UTC 2026\n")
+
+        // TASK-054: stage the empty world-readable /proc/bus/pci/devices node
+        // (the gfxtest PCI pre-check must not EACCES-fatal on the PCI-less
+        // SoC). The file itself is always staged; the bind over /proc/bus/pci
+        // is added in getBindMounts() only when the host node is unreadable.
+        if (!procBusPciDir.exists()) {
+            procBusPciDir.mkdirs()
+        }
+        if (!procBusPciDevices.exists()) {
+            procBusPciDevices.writeText("")
+        }
+        try {
+            procBusPciDir.setReadable(true, false)
+            procBusPciDir.setExecutable(true, false)
+            procBusPciDevices.setReadable(true, false)
+            procBusPciDevices.setWritable(false, false)
+        } catch (_: Throwable) {}
 
         materializeSysfs()
 
@@ -289,6 +316,15 @@ class FakeFsManager(
             if (!hostProcChecker(hostNode)) {
                 mounts.add(BindMount(syntheticFile.absolutePath, hostNode))
             }
+        }
+
+        // 5. PCI-less SoC overlay (TASK-054): bind the staged empty
+        //    /proc/bus/pci over the host's root-owned EACCES node only when
+        //    it is unreadable (mirrors the synthetic proc nodes above).
+        //    Verified on-device that PRoot resolves this narrow bind under
+        //    the /proc pseudo-mount regardless of -b registration order.
+        if (!hostProcChecker("/proc/bus/pci/devices")) {
+            mounts.add(BindMount(procBusPciDir.absolutePath, "/proc/bus/pci"))
         }
 
         return mounts
