@@ -81,6 +81,36 @@ static exec_kind_t inspect_executable(const char *host_path, char *interp_out, s
     return EXEC_KIND_ERROR;
 }
 
+/* TASK-050 AC-01: env-gated exec routing audit trace (ALW_EXEC_TRACE=1).
+ * Logs every route_exec decision to the guest /tmp (VFS-translated) so
+ * hook/scriptlet subprocess routing can be audited on-device. The static
+ * check caches getenv() once; zero cost when the variable is unset. */
+static void alw_exec_trace(const char *pathname, exec_kind_t kind, const char *host_target,
+                           const char *branch, char *const *argv) {
+    static int enabled = -1;
+    if (enabled < 0) {
+        const char *e = getenv("ALW_EXEC_TRACE");
+        enabled = (e && e[0] && strcmp(e, "0") != 0) ? 1 : 0;
+    }
+    if (!enabled) return;
+    char tbuf[PATH_MAX];
+    const char *tp = translate_path("/tmp/alw_exec_trace.log", tbuf, sizeof(tbuf));
+    int fd = (int)raw_syscall6(SYS_openat, AT_FDCWD, (long)tp,
+                               O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0644, 0, 0);
+    if (fd < 0) return;
+    char line[PATH_MAX * 3];
+    int n = snprintf(line, sizeof(line),
+                     "pid=%d path=%s kind=%d target=%s branch=%s argv0=%s\n",
+                     (int)getpid(), pathname ? pathname : "(null)", (int)kind,
+                     host_target ? host_target : "(null)", branch ? branch : "(null)",
+                     (argv && argv[0]) ? argv[0] : "(null)");
+    if (n > 0) {
+        ssize_t w = raw_syscall6(SYS_write, fd, (long)line, (long)n, 0, 0, 0);
+        (void)w;
+    }
+    raw_syscall6(SYS_close, fd, 0, 0, 0, 0, 0);
+}
+
 static void strip_vfs_preload(const char *val, char *out, size_t outsz) {
     out[0] = '\0';
     if (!val || !val[0]) return;
@@ -90,6 +120,55 @@ static void strip_vfs_preload(const char *val, char *out, size_t outsz) {
     size_t pos = 0;
     for (char *tok = strtok_r(copy, ":", &save); tok; tok = strtok_r(NULL, ":", &save)) {
         if (strstr(tok, "libvfs_preload.so") != NULL) continue;
+        int n = snprintf(out + pos, outsz - pos, "%s%s", pos > 0 ? ":" : "", tok);
+        if (n < 0 || (size_t)n >= outsz - pos) break;
+        pos += (size_t)n;
+    }
+    free(copy);
+}
+
+/* TASK-050 AC-01: true when `p` points inside the guest rootfs, accepting
+ * both /data/data/... and /data/user/0/... spellings (the app dir is the
+ * same tree; LdFastRunner, the harness and the session disagree on which
+ * spelling they export). Mirrors the chroot() normalization in
+ * vfs_fs_stat.c. */
+static bool alw_path_in_profile_root(const char *p) {
+    if (!g_profile_root[0] || !p || p[0] != '/') return false;
+    if (prefix_match(p, g_profile_root, g_profile_root_len)) return true;
+    char alt[PATH_MAX];
+    int n;
+    if (strncmp(p, "/data/data", 10) == 0) {
+        n = snprintf(alt, sizeof(alt), "/data/user/0%s", p + 10);
+    } else if (strncmp(p, "/data/user/0", 12) == 0) {
+        n = snprintf(alt, sizeof(alt), "/data/data%s", p + 12);
+    } else {
+        return false;
+    }
+    if (n <= 0 || (size_t)n >= sizeof(alt)) return false;
+    return prefix_match(alt, g_profile_root, g_profile_root_len);
+}
+
+/* TASK-050 AC-01: strip every guest-rootfs entry from an LD_PRELOAD value.
+ * The static-proot fallback spawns Android's lib_proot.so, a bionic binary
+ * linked by /system/bin/linker64. Bionic children must not inherit guest
+ * glibc preload libraries: libtva_drm_shim_wayland.so (global LD_PRELOAD
+ * since TASK-048) needs libxcb.so.1, which bionic cannot resolve because
+ * the guest LD_LIBRARY_PATH is deliberately dropped for it (guest libc.so
+ * is a GNU ld script and poisons bionic otherwise). The child then dies
+ * with "CANNOT LINK EXECUTABLE ...: library libxcb.so.1 not found" and
+ * pacman reports "command failed to execute correctly" after every
+ * transaction, because ldconfig is a static-pie guest binary and always
+ * takes this route. Host-side preload entries are kept. */
+static void strip_guest_preload(const char *val, char *out, size_t outsz) {
+    out[0] = '\0';
+    if (!val || !val[0]) return;
+    char *copy = strdup(val);
+    if (!copy) return;
+    char *save = NULL;
+    size_t pos = 0;
+    for (char *tok = strtok_r(copy, ":", &save); tok; tok = strtok_r(NULL, ":", &save)) {
+        if (strstr(tok, "libvfs_preload.so") != NULL) continue;
+        if (alw_path_in_profile_root(tok)) continue;
         int n = snprintf(out + pos, outsz - pos, "%s%s", pos > 0 ? ":" : "", tok);
         if (n < 0 || (size_t)n >= outsz - pos) break;
         pos += (size_t)n;
@@ -108,6 +187,7 @@ static char **build_env_for_exec(char *const envp[], const char *virtual_exe, bo
 
     bool has_preload = false, has_root = false, has_fakefs = false;
     bool has_rt = false, has_ld = false, has_proot = false;
+    bool has_libpath = false;
 
     size_t out = 0;
     for (size_t i = 0; i < count; i++) {
@@ -115,7 +195,7 @@ static char **build_env_for_exec(char *const envp[], const char *virtual_exe, bo
         if (strncmp(envp[i], "LD_PRELOAD=", 11) == 0) {
             if (strip_preload) {
                 char cleaned[PATH_MAX];
-                strip_vfs_preload(envp[i] + 11, cleaned, sizeof(cleaned));
+                strip_guest_preload(envp[i] + 11, cleaned, sizeof(cleaned));
                 if (cleaned[0]) {
                     char kv[PATH_MAX + 16];
                     snprintf(kv, sizeof(kv), "LD_PRELOAD=%s", cleaned);
@@ -129,16 +209,19 @@ static char **build_env_for_exec(char *const envp[], const char *virtual_exe, bo
         else if (strncmp(envp[i], "ALW_LD_FAST_RUNTIME=", 20) == 0) has_rt = true;
         else if (strncmp(envp[i], "ALW_LD_FAST_LD=", 15) == 0) has_ld = true;
         else if (strncmp(envp[i], "ALW_PROOT_BIN=", 14) == 0) has_proot = true;
-        else if (strip_preload && strncmp(envp[i], "LD_LIBRARY_PATH=", 16) == 0) {
-            /* Static-proot fallback: the exec target is Android's lib_proot.so, a
-             * bionic binary whose interpreter is /system/bin/linker64. Leaving the
-             * guest /usr/lib on LD_LIBRARY_PATH makes bionic load the guest
-             * libc.so -- which is a GNU *linker script* ("/* GNU ld script"),
-             * not an ELF, so the daemon dies with
-             *   CANNOT LINK EXECUTABLE ".../lib_proot.so":
-             *   ".../usr/lib/libc.so" has bad ELF magic: 2f2a2047
-             * dropping the variable lets bionic use its own system libs. */
-            continue;
+        else if (strncmp(envp[i], "LD_LIBRARY_PATH=", 16) == 0) {
+            has_libpath = true;
+            if (strip_preload) {
+                /* Static-proot fallback: the exec target is Android's lib_proot.so, a
+                 * bionic binary whose interpreter is /system/bin/linker64. Leaving the
+                 * guest /usr/lib on LD_LIBRARY_PATH makes bionic load the guest
+                 * libc.so -- which is a GNU *linker script* ("/* GNU ld script"),
+                 * not an ELF, so the daemon dies with
+                 *   CANNOT LINK EXECUTABLE ".../lib_proot.so":
+                 *   ".../usr/lib/libc.so" has bad ELF magic: 2f2a2047
+                 * dropping the variable lets bionic use its own system libs. */
+                continue;
+            }
         }
         new_env[out++] = strdup(envp[i]);
     }
@@ -146,6 +229,17 @@ static char **build_env_for_exec(char *const envp[], const char *virtual_exe, bo
     char tmp[PATH_MAX + 32];
     if (!strip_preload && !has_preload && g_preload_path[0]) {
         snprintf(tmp, sizeof(tmp), "LD_PRELOAD=%s", g_preload_path);
+        new_env[out++] = strdup(tmp);
+    }
+    /* TASK-050 AC-01: preserve the guest library search path in the child
+     * envp. pacman/libalpm scriptlet + hook subprocesses are spawned with a
+     * stripped or custom envp; the loader argv already carries
+     * --library-path <g_libpath>, but glibc tools and dlopen() callers read
+     * LD_LIBRARY_PATH from the environment, so re-export the cached guest
+     * path when the parent envp dropped it. Never re-added on the bionic
+     * static-proot route (see above). */
+    if (!strip_preload && !has_libpath && g_libpath[0]) {
+        snprintf(tmp, sizeof(tmp), "LD_LIBRARY_PATH=%s", g_libpath);
         new_env[out++] = strdup(tmp);
     }
     if (!has_root && g_profile_root[0]) {
@@ -280,6 +374,7 @@ static int route_exec(const char *pathname, char *const argv[], char *const envp
     char interp[PATH_MAX] = "";
     char sb_arg[256] = "";
     exec_kind_t kind = inspect_executable(host_target, interp, sizeof(interp), sb_arg, sizeof(sb_arg));
+    alw_exec_trace(pathname, kind, host_target, "inspect", argv);
 
     if (kind == EXEC_KIND_SHEBANG) {
         size_t argc = 0;
@@ -299,6 +394,27 @@ static int route_exec(const char *pathname, char *const argv[], char *const envp
         int rc = route_exec(interp, sb_argv, envp, use_spawn, pid_out, fa, attr);
         free(sb_argv);
         return rc;
+    }
+
+    /* TASK-050 AC-01: usrmerge guard. pacman scriptlet/hook subprocesses exec
+     * classic guest system paths (/bin/sh, /sbin/*). On a guest rootfs whose
+     * /bin symlink is missing those translate to nonexistent host paths and
+     * the direct-exec fallthrough could reach Android's Bionic /system/bin/sh
+     * (wrong libc, wrong everything). Retry the same exec under the guest
+     * /usr/bin/<tool> instead; the recursion cannot re-enter this guard
+     * because the rewritten path starts with /usr/. */
+    if (kind == EXEC_KIND_ERROR && g_profile_root[0] && effective_path &&
+        (strncmp(effective_path, "/bin/", 5) == 0 ||
+         strncmp(effective_path, "/sbin/", 6) == 0)) {
+        const char *base = strrchr(effective_path, '/');
+        if (base && base[1]) {
+            char alt[PATH_MAX];
+            int n = snprintf(alt, sizeof(alt), "/usr/bin/%s", base + 1);
+            if (n > 0 && (size_t)n < sizeof(alt)) {
+                alw_exec_trace(effective_path, kind, host_target, "usrmerge_retry", argv);
+                return route_exec(alt, argv, envp, use_spawn, pid_out, fa, attr);
+            }
+        }
     }
 
     bool is_static_proot = (kind == EXEC_KIND_STATIC_ELF && g_proot_path[0]);
@@ -341,6 +457,7 @@ static int route_exec(const char *pathname, char *const argv[], char *const envp
         for (size_t i = 1; i < argc; i++) new_argv[idx++] = argv[i];
         new_argv[idx] = NULL;
 
+        alw_exec_trace(pathname, kind, host_target, "loader", new_argv);
         if (use_spawn) {
             rc = real_posix_spawn(pid_out, g_ld_path, fa, attr, new_argv, new_env);
         } else {
@@ -391,6 +508,7 @@ static int route_exec(const char *pathname, char *const argv[], char *const envp
         for (size_t i = 1; i < argc; i++) new_argv[idx++] = argv[i];
         new_argv[idx] = NULL;
 
+        alw_exec_trace(pathname, kind, host_target, "static_proot", new_argv);
         if (use_spawn) {
             rc = real_posix_spawn(pid_out, g_proot_path, fa, attr, new_argv, new_env);
         } else {
@@ -398,6 +516,7 @@ static int route_exec(const char *pathname, char *const argv[], char *const envp
         }
         free(new_argv);
     } else {
+        alw_exec_trace(pathname, kind, host_target, "direct", argv);
         if (use_spawn) {
             rc = real_posix_spawn(pid_out, host_target, fa, attr, argv, new_env);
         } else {
@@ -651,6 +770,13 @@ long syscall(long number, ...) {
                                  ? (((int)a4 & AT_SYMLINK_NOFOLLOW) ? translate_path(p, buf, sizeof(buf))
                                                                       : translate_path_follow(p, buf, sizeof(buf)))
                                  : p;
+#if defined(__aarch64__)
+            /* aarch64 has no faccessat2 syscall (439); Android seccomp blocks
+             * it. Remap to faccessat(48) keeping only AT_EACCESS. */
+            if (number == SYS_faccessat2) {
+                return real_syscall(SYS_faccessat, a1, tp, a3, ((int)a4 & AT_EACCESS), a5, a6);
+            }
+#endif
             return real_syscall(number, a1, tp, a3, a4, a5, a6);
         }
         case SYS_readlinkat: {

@@ -112,6 +112,24 @@ class RiceShimGeneratorTest {
     }
 
     @Test
+    fun testKittyShimStartsInHomeDirectory() {
+        val shim = RiceShimGenerator.KITTY_SHIM
+        // TASK-050 AC-04: the session tree inherits the host profile root as
+        // CWD; the shim must move to $HOME before exec so every terminal
+        // (keybind, menu, manual spawn) starts its shell in /home/alw.
+        assertTrue(shim.contains("cd \"\$HOME\""))
+        // The cd must be guarded: never fail the shim when HOME is unset or
+        // missing (fresh provisioning before useradd).
+        assertTrue(shim.contains("[ -n \"\$HOME\" ]"))
+        assertTrue(shim.contains("[ -d \"\$HOME\" ]"))
+        assertTrue(shim.contains("2>/dev/null || true"))
+        // The guard must run before the first exec path.
+        val cdIdx = shim.indexOf("cd \"\$HOME\"")
+        val firstExecIdx = shim.indexOf("exec /usr/bin/kitty")
+        assertTrue(cdIdx in 0 until firstExecIdx)
+    }
+
+    @Test
     fun testInstallEnvShims() {
         val envDir = tempFolder.newFolder("env_d")
         RiceShimGenerator.installEnvShims(envDir)

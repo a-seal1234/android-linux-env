@@ -46,6 +46,33 @@ data class ProvisioningConfig(
  */
 object ArchProvisioningScriptBuilder {
 
+    /**
+     * TASK-050 AC-03: embedded absolute-DT_NEEDED normalizer (guest-side
+     * Python script, shipped as a classpath resource).
+     *
+     * The staged glibc loader (lib_ld_fast.so) opens a dependent object's
+     * absolute DT_NEEDED entries (e.g. `mpv` -> `/usr/lib/libmujs.so`) through
+     * its own raw openat wrappers, resolving them literally against the
+     * Android root. Those opens cannot be interposed by libvfs_preload, and
+     * dlopen'd libraries never pass through the exec router, so the only
+     * robust fix is to normalize the entries on disk: rewrite absolute
+     * DT_NEEDED strings in place to bare SONAMEs (same-size, offset-
+     * preserving .dynstr slot overwrite) so the loader resolves them via
+     * `--library-path`. Wired up as a pacman PostTransaction hook (step 2)
+     * plus a one-shot provisioning pass (end of step 8) for base-tarball
+     * packages that never see a transaction. Kill switch:
+     * ALW_ABSOLUTE_DT_NEEDED=0 restores the un-normalized behaviour.
+     */
+    private const val FIX_DT_NEEDED_RESOURCE = "/alw/fix-dt-needed.py"
+
+    /** Read-only lookup for tests; empty string when the resource is missing. */
+    fun fixDtNeededScript(): String =
+        ArchProvisioningScriptBuilder::class.java.getResourceAsStream(FIX_DT_NEEDED_RESOURCE)
+            ?.bufferedReader()
+            ?.use { it.readText() }
+            ?.trimEnd()
+            ?: ""
+
     fun buildScript(config: ProvisioningConfig): String {
         val allPackages = (ProvisioningConfig.defaultCorePackages + config.additionalPackages).distinct()
         val totalSteps = 8
@@ -101,6 +128,35 @@ object ArchProvisioningScriptBuilder {
             appendLine("        sed -i '/\\[options\\]/a CacheDir = /var/cache/pacman/pkg' /etc/pacman.conf")
             appendLine("    fi")
             appendLine("fi")
+            // TASK-050 AC-03: materialize the absolute-DT_NEEDED normalizer BEFORE any
+            // pacman transaction so its PostTransaction hook fires for every install
+            // and upgrade from here on (idempotent; ALW_ABSOLUTE_DT_NEEDED=0 disables).
+            val fixDtNeeded = fixDtNeededScript()
+            if (fixDtNeeded.isNotEmpty()) {
+                appendLine("# TASK-050 AC-03: absolute DT_NEEDED normalizer + pacman hook")
+                appendLine("mkdir -p /etc/alw /etc/pacman.d/hooks")
+                appendLine("cat <<'ALW_FIX_DT_NEEDED_PY_EOF' > /etc/alw/fix-dt-needed.py")
+                fixDtNeeded.lines().forEach { appendLine(it) }
+                appendLine("ALW_FIX_DT_NEEDED_PY_EOF")
+                appendLine("chmod 0755 /etc/alw/fix-dt-needed.py")
+                appendLine("cat <<'ALW_FIX_DT_NEEDED_HOOK_EOF' > /etc/pacman.d/hooks/99-alw-fix-dt-needed.hook")
+                appendLine("[Trigger]")
+                appendLine("Type = Path")
+                appendLine("Operation = Install")
+                appendLine("Operation = Upgrade")
+                appendLine("Target = usr/lib/*")
+                appendLine("Target = usr/lib64/*")
+                appendLine("Target = usr/bin/*")
+                appendLine("Target = usr/sbin/*")
+                appendLine("Target = usr/libexec/*")
+                appendLine()
+                appendLine("[Action]")
+                appendLine("Description = Normalizing absolute DT_NEEDED entries to bare SONAMEs (ALW TASK-050)")
+                appendLine("When = PostTransaction")
+                appendLine("Exec = /usr/bin/python3 /etc/alw/fix-dt-needed.py")
+                appendLine("ALW_FIX_DT_NEEDED_HOOK_EOF")
+                appendLine()
+            }
             if (config.ignoreKernelPackages) {
                 appendLine("# Prevent kernel and initramfs hooks from executing inside PRoot")
                 appendLine("if [ -f /etc/pacman.conf ]; then")
@@ -749,6 +805,15 @@ object ArchProvisioningScriptBuilder {
             appendLine("        pacman -U --noconfirm /tmp/mesa-android/mesa-1:*.pkg.tar.xz /tmp/mesa-android/vulkan-freedreno-*.pkg.tar.xz /tmp/mesa-android/vulkan-mesa-implicit-layers-*.pkg.tar.xz || true")
             appendLine("    fi")
             appendLine("    rm -rf /tmp/mesa-android")
+            appendLine("fi")
+            appendLine()
+
+            // TASK-050 AC-03: one-shot normalization of pre-existing ELFs. Base-tarball
+            // packages never pass through a pacman transaction, so the step-2 hook
+            // cannot have seen them. Idempotent; ALW_ABSOLUTE_DT_NEEDED=0 disables.
+            appendLine("# TASK-050 AC-03: one-shot absolute DT_NEEDED normalization pass")
+            appendLine("if [ -f /etc/alw/fix-dt-needed.py ] && command -v python3 >/dev/null 2>&1; then")
+            appendLine("    python3 /etc/alw/fix-dt-needed.py || echo 'DT_NEEDED normalization warning, continuing'")
             appendLine("fi")
             appendLine()
 

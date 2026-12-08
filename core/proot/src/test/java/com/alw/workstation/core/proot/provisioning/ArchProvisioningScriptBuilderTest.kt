@@ -102,6 +102,44 @@ class ArchProvisioningScriptBuilderTest {
     }
 
     @Test
+    fun testAbsoluteDtNeededNormalizerWired() {
+        // TASK-050 AC-03: the generated provisioning script must materialize
+        // the absolute-DT_NEEDED normalizer (guest Python script + pacman
+        // PostTransaction hook) BEFORE the first pacman transaction, and run
+        // a one-shot normalization pass at the end for base-tarball packages.
+        val config = ProvisioningConfig(
+            defaultUser = "developer",
+            shell = "/bin/bash"
+        )
+        val script = ArchProvisioningScriptBuilder.buildScript(config)
+
+        // The embedded normalizer script resource is present and non-trivial.
+        val normalizer = ArchProvisioningScriptBuilder.fixDtNeededScript()
+        assertTrue(normalizer.isNotEmpty())
+        assertTrue(normalizer.contains("DT_NEEDED"))
+        assertTrue(normalizer.contains("ALW_ABSOLUTE_DT_NEEDED"))
+
+        // Guest-side materialization targets.
+        assertTrue(script.contains("/etc/alw/fix-dt-needed.py"))
+        assertTrue(script.contains("/etc/pacman.d/hooks/99-alw-fix-dt-needed.hook"))
+        assertTrue(script.contains("When = PostTransaction"))
+        assertTrue(script.contains("Exec = /usr/bin/python3 /etc/alw/fix-dt-needed.py"))
+
+        // The hook + script must be written before the first pacman transaction
+        // (system sync), so every install/upgrade fires the hook.
+        val hookIdx = script.indexOf("99-alw-fix-dt-needed.hook")
+        val syncIdx = script.indexOf("pacman -Syyu --noconfirm")
+        assertTrue(hookIdx in 0 until syncIdx)
+
+        // A one-shot pass runs at the very end (after Mesa staging) and is
+        // guarded so a missing python3 never breaks provisioning.
+        assertTrue(script.contains("python3 /etc/alw/fix-dt-needed.py || echo 'DT_NEEDED normalization warning, continuing'"))
+        val oneShotIdx = script.indexOf("one-shot absolute DT_NEEDED normalization pass")
+        val completeIdx = script.indexOf("Provisioning complete!")
+        assertTrue(oneShotIdx in 0 until completeIdx)
+    }
+
+    @Test
     fun testAdditionalPackagesIncluded() {
         val config = ProvisioningConfig(
             additionalPackages = listOf("tmux", "htop", "rust")

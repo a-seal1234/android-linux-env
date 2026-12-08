@@ -726,30 +726,10 @@ static int vfs_root_matches(const char *tp) {
     return 0;
 }
 
-int statvfs(const char *path, struct statvfs *buf) {
-    if (__builtin_expect(!g_initialized || g_in_init, 0)) {
-        if (real_statvfs) return real_statvfs(path, buf);
-        return (int)raw_syscall6(98, (long)path, (long)buf, 0, 0, 0, 0); /* SYS_statvfs */
-    }
-    char tbuf[PATH_MAX];
-    const char *tp = statvfs_translate(path, tbuf, sizeof(tbuf));
-    int rc;
-    if (real_statvfs) {
-        rc = real_statvfs(tp, buf);
-    } else {
-        rc = (int)raw_syscall6(98, (long)tp, (long)buf, 0, 0, 0, 0); /* SYS_statvfs */
-    }
-    if (rc == 0 && vfs_root_matches(tp)) {
-        buf->f_flag &= ~(unsigned long)ST_RDONLY;
-    }
-    return rc;
-}
-
-int statvfs64(const char *path, struct statvfs64 *buf) {
-    return statvfs(path, (struct statvfs *)buf);
-}
-
-int statfs(const char *path, struct statfs *buf) {
+/* Core statfs implementation shared by statfs()/statfs64() and the statvfs
+ * conversion below. Translates the path and clears ST_RDONLY for guest-root
+ * backed filesystems. */
+static int statfs_translated(const char *path, struct statfs *buf) {
     if (__builtin_expect(!g_initialized || g_in_init, 0)) {
         if (real_statfs) return real_statfs(path, buf);
         return (int)raw_syscall6(SYS_statfs, (long)path, (long)buf, 0, 0, 0, 0);
@@ -766,6 +746,41 @@ int statfs(const char *path, struct statfs *buf) {
         buf->f_flags &= ~(unsigned int)ST_RDONLY;
     }
     return rc;
+}
+
+/* TASK-050 AC-01: aarch64 has no statvfs syscall (__NR_statvfs is undefined)
+ * and glibc's statvfs() wrapper fails with ENOSYS on this guest, which broke
+ * libalpm's package-cache check inside live sessions ("couldn't find or
+ * create package cache, using /tmp/ instead" followed by transaction
+ * failures). statfs() works (glibc + raw nr43), so implement statvfs() as a
+ * struct statfs -> struct statvfs conversion on the translated path. */
+int statvfs(const char *path, struct statvfs *buf) {
+    struct statfs sfs;
+    if (statfs_translated(path, &sfs) != 0) return -1;
+    buf->f_bsize = (unsigned long)sfs.f_bsize;
+    buf->f_frsize = (unsigned long)sfs.f_frsize;
+    buf->f_blocks = sfs.f_blocks;
+    buf->f_bfree = sfs.f_bfree;
+    buf->f_bavail = sfs.f_bavail;
+    buf->f_files = sfs.f_files;
+    buf->f_ffree = sfs.f_ffree;
+    buf->f_favail = 0;
+#ifdef __aarch64__
+    buf->f_fsid = (unsigned long)sfs.f_fsid.__val[0];
+#else
+    buf->f_fsid = (unsigned long)sfs.f_fsid;
+#endif
+    buf->f_flag = (unsigned long)sfs.f_flags;
+    buf->f_namemax = (unsigned long)sfs.f_namelen;
+    return 0;
+}
+
+int statvfs64(const char *path, struct statvfs64 *buf) {
+    return statvfs(path, (struct statvfs *)buf);
+}
+
+int statfs(const char *path, struct statfs *buf) {
+    return statfs_translated(path, buf);
 }
 
 int statfs64(const char *path, struct statfs64 *buf) {
@@ -1019,9 +1034,22 @@ int lstat64(const char *pathname, struct stat64 *statbuf) {
     return fstatat64(AT_FDCWD, pathname, statbuf, AT_SYMLINK_NOFOLLOW);
 }
 
+/* TASK-050 AC-01: aarch64 has no faccessat2 syscall (439 is x86-only; Android
+ * seccomp blocks it with SIGSYS/ENETDOWN, which the sigsys handler masks as
+ * ENOSYS). pacman/libalpm's cache-dir and package-file readability checks use
+ * faccessat2, so remap to faccessat(48), keeping only the flags the kernel
+ * accepts (AT_EACCESS); AT_SYMLINK_NOFOLLOW is approximated by follow. */
+#if defined(__aarch64__)
+#define VFS_FACCESSAT_NR  SYS_faccessat
+#define VFS_FACCESSAT_FL  (flags & AT_EACCESS)
+#else
+#define VFS_FACCESSAT_NR  SYS_faccessat2
+#define VFS_FACCESSAT_FL  (flags)
+#endif
+
 int faccessat(int dirfd, const char *pathname, int mode, int flags) {
     if (__builtin_expect(!g_initialized || g_in_init, 0)) {
-        return (int)raw_syscall6(SYS_faccessat2, dirfd, (long)pathname, mode, flags, 0, 0);
+        return (int)raw_syscall6(VFS_FACCESSAT_NR, dirfd, (long)pathname, mode, VFS_FACCESSAT_FL, 0, 0);
     }
     resolve_syms();
     char buf[PATH_MAX];
@@ -1030,12 +1058,12 @@ int faccessat(int dirfd, const char *pathname, int mode, int flags) {
                                    ? translate_path(pathname, buf, sizeof(buf))
                                    : translate_path_follow(pathname, buf, sizeof(buf)))
                             : pathname;
-    return (int)raw_syscall6(SYS_faccessat2, dirfd, (long)tpath, mode, flags, 0, 0);
+    return (int)raw_syscall6(VFS_FACCESSAT_NR, dirfd, (long)tpath, mode, VFS_FACCESSAT_FL, 0, 0);
 }
 
 int faccessat2(int dirfd, const char *pathname, int mode, int flags) {
     if (__builtin_expect(!g_initialized || g_in_init, 0)) {
-        return (int)raw_syscall6(SYS_faccessat2, dirfd, (long)pathname, mode, flags, 0, 0);
+        return (int)raw_syscall6(VFS_FACCESSAT_NR, dirfd, (long)pathname, mode, VFS_FACCESSAT_FL, 0, 0);
     }
     char buf[PATH_MAX];
     const char *tpath = (pathname && pathname[0] == '/')
@@ -1043,7 +1071,7 @@ int faccessat2(int dirfd, const char *pathname, int mode, int flags) {
                                    ? translate_path(pathname, buf, sizeof(buf))
                                    : translate_path_follow(pathname, buf, sizeof(buf)))
                             : pathname;
-    return (int)raw_syscall6(SYS_faccessat2, dirfd, (long)tpath, mode, flags, 0, 0);
+    return (int)raw_syscall6(VFS_FACCESSAT_NR, dirfd, (long)tpath, mode, VFS_FACCESSAT_FL, 0, 0);
 }
 
 int access(const char *pathname, int mode) {
@@ -1062,6 +1090,51 @@ int euidaccess(const char *pathname, int mode) {
 
 int eaccess(const char *pathname, int mode) {
     return access(pathname, mode);
+}
+
+/* TASK-050 AC-01: chroot() is blocked by Android seccomp for apps (SIGSYS ->
+ * ENOSYS). pacman/libalpm runs transaction scriptlets and hook subprocesses
+ * via chroot(handle->root) + execve("/usr/bin/sh"), which failed with
+ * "could not change the root directory (Function not implemented)" inside
+ * live sessions. The whole guest path space is already translated onto the
+ * host root, so chroot("/") (or the guest root itself) is a semantic no-op. */
+int chroot(const char *path) {
+    if (!path || path[0] != '/') {
+        errno = EINVAL;
+        return -1;
+    }
+    if (path[1] == '\0') return 0; /* "/" */
+    /* pacman/libalpm pass the host root as e.g.
+     * "/data/data/<pkg>/files/rootfs/<profile>/" while g_profile_root uses
+     * the "/data/user/0/..." form; accept both spellings and trailing
+     * slashes. */
+    char nbuf[PATH_MAX];
+    const char *np = path;
+    size_t plen = strlen(path);
+    while (plen > 1 && path[plen - 1] == '/') plen--;
+    if (plen >= sizeof(nbuf)) plen = sizeof(nbuf) - 1;
+    memcpy(nbuf, path, plen);
+    nbuf[plen] = '\0';
+    if (g_profile_root_len > 0 && prefix_match(nbuf, g_profile_root, g_profile_root_len)) return 0;
+    if (plen >= 10 && memcmp(nbuf, "/data/data", 10) == 0) {
+        char alt[PATH_MAX];
+        int n = snprintf(alt, sizeof(alt), "/data/user/0%s", nbuf + 10);
+        if (n > 0 && g_profile_root_len > 0 &&
+            prefix_match(alt, g_profile_root, g_profile_root_len)) return 0;
+    }
+#ifdef ALW_VFS_CHROOT_DEBUG
+    {
+        int dfd = open("/tmp/alw_vfs_chroot_debug.log", O_WRONLY | O_CREAT | O_APPEND, 0644);
+        if (dfd >= 0) {
+            char ln[512];
+            int n = snprintf(ln, sizeof(ln), "chroot MISS path=%s root=%s\n", path, g_profile_root);
+            if (n > 0) { ssize_t w = write(dfd, ln, (size_t)n); (void)w; }
+            close(dfd);
+        }
+    }
+#endif
+    errno = EPERM;
+    return -1;
 }
 
 ssize_t readlinkat(int dirfd, const char *pathname, char *buf, size_t bufsiz) {

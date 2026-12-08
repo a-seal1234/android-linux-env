@@ -646,6 +646,12 @@ exec "${'$'}@"
     const val KITTY_SHIM = """#!/bin/sh
 # ALW LD_FAST kitty shim: bypass kitty's Go `kitten` helper paths that break under
 # the ld_fast preload (Go bypasses the exec router). See RiceShimGenerator.KITTY_SHIM.
+# TASK-050 AC-04: the session tree inherits the host profile root as its CWD
+# (LdFastRunner workingDir), so every terminal opened from it would spawn its
+# shell in /data/data/.../archlinux-default. Move to ${'$'}HOME first: the VFS chdir
+# hook translates /home/alw onto the host rootfs and getcwd() reverse-
+# translates, so the shell prompt reports /home/alw.
+if [ -n "${'$'}HOME" ] && [ -d "${'$'}HOME" ]; then cd "${'$'}HOME" 2>/dev/null || true; fi
 case "${'$'}1" in
     +*) exec /usr/bin/kitty "${'$'}@";;
 esac

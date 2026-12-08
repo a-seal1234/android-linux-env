@@ -4,13 +4,13 @@
 **Initiative:** [Android Linux Workstation](../../initiatives/android-linux-workstation/INITIATIVE.md)
 **Task type:** Execution-backend compatibility polish (terminal, job control, loader resolution, session UX)
 **Board:** [Central task board](../../../TASKS.md) is the workflow-status source.
-**Owner / harness:** Unassigned / local Linux environment + `adb` (Xiaomi Pad 8)
+**Owner / harness:** Current session (2026-12-07 take-over) / local Linux environment + wireless `adb` `192.168.51.161:42689` (Xiaomi Pad 8, `25097RP43G`)
 **Planning workspace / branch / base:** `/media/DATA/project/android-linux-env` / `main`
 **Dev framework:** v0.2
 **Write scope (Allowed Files):** see section 6.
 **Risk:** Medium (loader-level changes in AC-03 can regress every LD_FAST process — see §5)
 **Priority:** **P0** (blocks on-device package management and interactive shell usability; parks TASK-049)
-**Status:** **Ready** — registered 2026-12-07 (planning-only; no device probes executed during drafting). Unblocks the parked [TASK-049](../TASK-049/TASK.md).
+**Status:** **In Progress** — Phase 0 evidence probes running (taken over 2026-12-07). Unblocks the parked [TASK-049](../TASK-049/TASK.md).
 **Depends on:** TASK-041 (LD_FAST backend, `libvfs_preload`, `lib_ld_fast.so` staging), TASK-042 (VFS storage/`statvfs` fixes, landed), TASK-043 (LD_FAST Firefox env), TASK-046 (live-session verification harness conventions). [TASK-049](../TASK-049/TASK.md) stays parked on hold until this task is done.
 
 **Verification target:** Xiaomi Pad 8 (Snapdragon 8s Gen 4 / Adreno 825, HyperOS, non-root), live Hyprland `LD_FAST` session (`DriverMode.FREEDRENO_KGSL`) plus the `run_ldfast.sh` / `run_ldfast2.sh` harness.
@@ -215,11 +215,44 @@ text, and any KGSL AHB-pool spike work (that stays parked in TASK-049 until this
 
 ## 7. Evidence
 
-- (to be created) `docs/tasks/TASK-050/evidence/phase-0-probes.md`
-- (to be created) `docs/tasks/TASK-050/evidence/verification.md`
+- `docs/tasks/TASK-050/evidence/phase-0-probes.md` — harness health, per-AC probe
+  results (AC-01 pacman chain + root cause, AC-02 SUBTASK-3 V1–V3 + fish, AC-03
+  on-device hook/one-shot/kill-switch + state-cache timings + host synthetic-ELF
+  tests, AC-04 root cause + live symptom reproduction), device findings
+  (HyperOS background network, benign proot chdir noise, shim re-staged at launch,
+  kitty window startup flakiness known issue).
+- `docs/tasks/TASK-050/evidence/verification.md` — per-AC verification status,
+  regression gates (`./gradlew test`, `assembleDebug`), deploy provenance
+  (preload MD5, APK reinstall), AC-03 design decision record, board findings.
 
 ## 8. History
 
+- **2026-12-08** — Phase 0 probes completed on device (USB ADB only; wireless
+  offline): AC-01 pacman chain RC=0 with root cause recorded (aarch64
+  `faccessat2`/`statvfs` divergence, fixed in the VFS syscall layer); AC-02
+  SUBTASK-3 V1–V3 + fish probes pass (no new hook attempts, stop rule respected);
+  AC-03 hook/one-shot/kill-switch verified on device, normalizer state cache
+  added (cold 15.2 s → warm 0.45–0.71 s) + host synthetic-ELF tests pass;
+  AC-04 root cause confirmed (`LdFastRunner` inherited `workingDir`) and live
+  symptom reproduced (fish prompt CWD `/d/d/c/files` under the old shim).
+- **2026-12-08** — Implementation: `resources/alw/fix-dt-needed.py` shipped as a
+  classpath resource and materialized in provisioning Step 2 (pacman
+  PostTransaction hook + script, before the first transaction) with a one-shot
+  normalization pass at the end of Step 8; `KITTY_SHIM` gains the guarded
+  `cd "$HOME"` (AC-04). New unit tests: `RiceShimGeneratorTest`
+  `testKittyShimStartsInHomeDirectory`, `ArchProvisioningScriptBuilderTest`
+  `testAbsoluteDtNeededNormalizerWired`. Gates: `./gradlew test` and
+  `assembleDebug` green; debug APK reinstalled; fresh session stages the fixed
+  shim (verified in the deployed file).
+- **2026-12-08** — Board findings recorded: AC-03 design decision (pacman hook +
+  same-size `.dynstr` rewrite instead of loader surgery — the loader's raw
+  `openat` wrappers are not interposable and dlopen never passes the exec
+  router); HyperOS background-network restriction (foreground the app before
+  guest DNS/TCP); `proot warning: can't chdir` is benign init noise; the app
+  re-stages shims at every session launch (manual mid-session deploys are
+  clobbered); kitty window startup under the LD_FAST session is slow/flaky
+  (known issue, outside AC-01..04 chains).
+- **2026-12-07** — Taken over by the current session (owner/harness assigned); Phase 0 probe execution started; wireless ADB `192.168.51.161:42689` verified online.
 - **2026-12-07** — Registered from the 2026-12-07 session reports (live-kitty pacman failure,
   SUBTASK-3 job-control evidence gap, `mpv` absolute `DT_NEEDED`, terminal CWD). Planning-only
   change; no device probes executed during drafting. Registered on the board as **Ready (P0)**;
