@@ -52,8 +52,14 @@ internal enum class GlassKbPage { LETTERS, SYMBOLS, FKEYS }
  *   high-frequency keys on the inner (center-facing) ends of both thumb
  *   arcs: Space and Backspace exist on BOTH halves (split-spacebar pattern),
  *   so either thumb can type space/delete without moving the hand.
+ * - [SPLIT70] — hardware-faithful "70% split" arrangement (user reference:
+ *   EPOMAKER Split70): number row split 1–6 (left, with Esc) / 7–0 plus
+ *   `-` `=` `⌫` (right); Edge-column modifiers (Tab/Caps/Shift stacked on
+ *   the left, Alt on the right bottom row); Enter on the right edge of the
+ *   home row; wide Space on both bottom rows (duplicated), arrows on the
+ *   right bottom row; page-cycle key pinned to the right edge of row 4.
  */
-enum class GlassKbLayout { CLASSIC, SPLIT_THUMB, SPLIT_MIRRORED }
+enum class GlassKbLayout { CLASSIC, SPLIT_THUMB, SPLIT_MIRRORED, SPLIT70 }
 
 /** One physical key description for the glass keyboard rows. */
 internal sealed interface GlassKeySpec {
@@ -91,20 +97,10 @@ internal fun GlassKeyPanel(
     }
 
     Column(modifier = modifier.fillMaxWidth()) {
-        if (layout == GlassKbLayout.CLASSIC) {
-            KeyRow(
-                keys = classicTopRow(side, page),
-                opacity = opacity,
-                latches = latches,
-                onCharKey = onCharKey,
-                onSpecialKey = onSpecialKey,
-                onStickyKey = onStickyKey,
-                keyHeight = 44.dp
-            )
-            Spacer(Modifier.height(6.dp))
-            for (row in keyboardRowsClassic(side, page)) {
+        when (layout) {
+            GlassKbLayout.CLASSIC -> {
                 KeyRow(
-                    keys = row,
+                    keys = classicTopRow(side, page),
                     opacity = opacity,
                     latches = latches,
                     onCharKey = onCharKey,
@@ -113,32 +109,59 @@ internal fun GlassKeyPanel(
                     keyHeight = 44.dp
                 )
                 Spacer(Modifier.height(6.dp))
+                for (row in keyboardRowsClassic(side, page)) {
+                    KeyRow(
+                        keys = row,
+                        opacity = opacity,
+                        latches = latches,
+                        onCharKey = onCharKey,
+                        onSpecialKey = onSpecialKey,
+                        onStickyKey = onStickyKey,
+                        keyHeight = 44.dp
+                    )
+                    Spacer(Modifier.height(6.dp))
+                }
             }
-        } else {
-            for (row in keyboardRowsSplit(side, page)) {
+            GlassKbLayout.SPLIT70 -> {
+                for (row in split70Rows(side, page)) {
+                    KeyRow(
+                        keys = row,
+                        opacity = opacity,
+                        latches = latches,
+                        onCharKey = onCharKey,
+                        onSpecialKey = onSpecialKey,
+                        onStickyKey = onStickyKey,
+                        keyHeight = 44.dp
+                    )
+                    Spacer(Modifier.height(6.dp))
+                }
+            }
+            else -> {
+                for (row in keyboardRowsSplit(side, page)) {
+                    KeyRow(
+                        keys = row,
+                        opacity = opacity,
+                        latches = latches,
+                        onCharKey = onCharKey,
+                        onSpecialKey = onSpecialKey,
+                        onStickyKey = onStickyKey,
+                        keyHeight = 42.dp
+                    )
+                    Spacer(Modifier.height(5.dp))
+                }
+                // Push the thumb arc to the panel bottom (natural thumb rest).
+                Spacer(Modifier.weight(1f))
                 KeyRow(
-                    keys = row,
+                    keys = thumbArcRow(side, page, layout),
                     opacity = opacity,
                     latches = latches,
                     onCharKey = onCharKey,
                     onSpecialKey = onSpecialKey,
                     onStickyKey = onStickyKey,
-                    keyHeight = 42.dp
+                    keyHeight = 46.dp,
+                    thumbStyle = true
                 )
-                Spacer(Modifier.height(5.dp))
             }
-            // Push the thumb arc to the panel bottom (natural thumb rest).
-            Spacer(Modifier.weight(1f))
-            KeyRow(
-                keys = thumbArcRow(side, page, layout),
-                opacity = opacity,
-                latches = latches,
-                onCharKey = onCharKey,
-                onSpecialKey = onSpecialKey,
-                onStickyKey = onStickyKey,
-                keyHeight = 46.dp,
-                thumbStyle = true
-            )
         }
     }
 }
@@ -285,6 +308,7 @@ private fun thumbArcRow(
             GlassKeySpec.SpecialKey(GlassKeymap.KEY_SPACE, "Space", 1.3f),
             GlassKeySpec.SpecialKey(GlassKeymap.KEY_BACKSPACE, "⌫", 1.1f)
         )
+        GlassKbLayout.SPLIT70 -> emptyList() // split70 renders its own bottom rows
     }
     GlassPanel.RIGHT_KEYBOARD -> when (layout) {
         GlassKbLayout.CLASSIC -> emptyList()
@@ -304,6 +328,7 @@ private fun thumbArcRow(
             GlassKeySpec.SpecialKey(GlassKeymap.KEY_ENTER, "⏎", 1.05f),
             GlassKeySpec.Filler(1.5f) // pushes the cluster toward the inner end
         )
+        GlassKbLayout.SPLIT70 -> emptyList() // split70 renders its own bottom rows
     }
     GlassPanel.TRACKPAD -> emptyList() // thumb arc only exists on the KB halves
 }
@@ -385,6 +410,115 @@ private fun keyboardRowsSplit(side: GlassPanel, page: GlassKbPage): List<List<Gl
                 GlassKeySpec.CharKey('.'), GlassKeySpec.CharKey('/')
             ),
             arrowRow
+        )
+    }
+}
+
+// ---------------------------------------------------------------------------
+// SPLIT70 layout (hardware-faithful "70% split", user reference)
+// ---------------------------------------------------------------------------
+
+/**
+ * Left half: Esc+1–6 / Tab+QWERT / Caps+ASDFG / Shift+ZXCVB (edge-column
+ * modifiers like a real keyboard) / Super+Ctrl+Alt+wide Space bottom row.
+ * Right half: 7–0 - = ⌫ / YUIOP [ ] / HJKL ; ' ⏎ (Enter right edge) /
+ * NM , . / + pinned page-cycle / Alt + ← ↓ ↑ → + wide Space bottom row.
+ * Page-dependent: only the right half's top rows change (symbols / F-keys).
+ */
+private fun split70Rows(side: GlassPanel, page: GlassKbPage): List<List<GlassKeySpec>> {
+    if (side == GlassPanel.LEFT_KEYBOARD) {
+        return listOf(
+            listOf(
+                GlassKeySpec.SpecialKey(GlassKeymap.KEY_ESC, "Esc", 1.15f),
+                GlassKeySpec.CharKey('1'), GlassKeySpec.CharKey('2'), GlassKeySpec.CharKey('3'),
+                GlassKeySpec.CharKey('4'), GlassKeySpec.CharKey('5'), GlassKeySpec.CharKey('6')
+            ),
+            listOf(
+                GlassKeySpec.SpecialKey(GlassKeymap.KEY_TAB, "Tab", 1.3f),
+                GlassKeySpec.CharKey('Q'), GlassKeySpec.CharKey('W'), GlassKeySpec.CharKey('E'),
+                GlassKeySpec.CharKey('R'), GlassKeySpec.CharKey('T')
+            ),
+            listOf(
+                GlassKeySpec.SpecialKey(GlassKeymap.KEY_CAPSLOCK, "⇪", 1.3f),
+                GlassKeySpec.CharKey('A'), GlassKeySpec.CharKey('S'), GlassKeySpec.CharKey('D'),
+                GlassKeySpec.CharKey('F'), GlassKeySpec.CharKey('G')
+            ),
+            listOf(
+                GlassKeySpec.StickyKey(StickyModifiers.MOD_SHIFT, "⇧", 1.5f),
+                GlassKeySpec.CharKey('Z'), GlassKeySpec.CharKey('X'), GlassKeySpec.CharKey('C'),
+                GlassKeySpec.CharKey('V'), GlassKeySpec.CharKey('B')
+            ),
+            listOf(
+                GlassKeySpec.StickyKey(StickyModifiers.MOD_SUPER, "Super", 1.2f),
+                GlassKeySpec.StickyKey(StickyModifiers.MOD_CTRL, "Ctrl", 1.2f),
+                GlassKeySpec.StickyKey(StickyModifiers.MOD_ALT, "Alt", 1.2f),
+                GlassKeySpec.SpecialKey(GlassKeymap.KEY_SPACE, "Space", 2.4f)
+            )
+        )
+    }
+
+    // Right half — rows 4/5 are page-independent.
+    val row4 = listOf(
+        GlassKeySpec.CharKey('N'), GlassKeySpec.CharKey('M'), GlassKeySpec.CharKey(','),
+        GlassKeySpec.CharKey('.'), GlassKeySpec.CharKey('/'),
+        GlassKeySpec.SpecialKey(GLASS_PAGE_CYCLE_SCAN, pageLabel(page), 1.3f)
+    )
+    val bottomRow = listOf(
+        GlassKeySpec.StickyKey(StickyModifiers.MOD_ALT, "Alt", 1.1f),
+        GlassKeySpec.SpecialKey(GlassKeymap.KEY_LEFT, "←"),
+        GlassKeySpec.SpecialKey(GlassKeymap.KEY_DOWN, "↓"),
+        GlassKeySpec.SpecialKey(GlassKeymap.KEY_UP, "↑"),
+        GlassKeySpec.SpecialKey(GlassKeymap.KEY_RIGHT, "→"),
+        GlassKeySpec.SpecialKey(GlassKeymap.KEY_SPACE, "Space", 2.0f)
+    )
+    val homeRow = listOf(
+        GlassKeySpec.CharKey('H'), GlassKeySpec.CharKey('J'), GlassKeySpec.CharKey('K'),
+        GlassKeySpec.CharKey('L'), GlassKeySpec.CharKey(';'), GlassKeySpec.CharKey('\''),
+        GlassKeySpec.SpecialKey(GlassKeymap.KEY_ENTER, "⏎", 1.5f)
+    )
+
+    return when (page) {
+        GlassKbPage.SYMBOLS -> listOf(
+            listOf(
+                GlassKeySpec.CharKey('!'), GlassKeySpec.CharKey('@'), GlassKeySpec.CharKey('#'),
+                GlassKeySpec.CharKey('$'), GlassKeySpec.CharKey('%'), GlassKeySpec.CharKey('^'),
+                GlassKeySpec.SpecialKey(GlassKeymap.KEY_BACKSPACE, "⌫", 1.4f)
+            ),
+            listOf(
+                GlassKeySpec.CharKey('&'), GlassKeySpec.CharKey('*'), GlassKeySpec.CharKey('('),
+                GlassKeySpec.CharKey(')'), GlassKeySpec.CharKey('_'), GlassKeySpec.CharKey('+'),
+                GlassKeySpec.CharKey('{')
+            ),
+            listOf(
+                GlassKeySpec.CharKey('}'), GlassKeySpec.CharKey('|'), GlassKeySpec.CharKey(':'),
+                GlassKeySpec.CharKey('"'), GlassKeySpec.CharKey('~'), GlassKeySpec.CharKey('\\'),
+                GlassKeySpec.CharKey('`')
+            ),
+            row4,
+            bottomRow
+        )
+        GlassKbPage.FKEYS -> listOf(
+            GlassKeymap.FKEY_SCANCODES.take(6).map { GlassKeySpec.SpecialKey(it, "F${it - 58}") } +
+                GlassKeySpec.SpecialKey(GlassKeymap.KEY_BACKSPACE, "⌫", 1.4f),
+            GlassKeymap.FKEY_SCANCODES.drop(6).map { GlassKeySpec.SpecialKey(it, "F${it - 58}", 1.2f) },
+            homeRow,
+            row4,
+            bottomRow
+        )
+        GlassKbPage.LETTERS -> listOf(
+            listOf(
+                GlassKeySpec.CharKey('7'), GlassKeySpec.CharKey('8'), GlassKeySpec.CharKey('9'),
+                GlassKeySpec.CharKey('0'), GlassKeySpec.CharKey('-'), GlassKeySpec.CharKey('='),
+                GlassKeySpec.SpecialKey(GlassKeymap.KEY_BACKSPACE, "⌫", 1.4f)
+            ),
+            listOf(
+                GlassKeySpec.CharKey('Y'), GlassKeySpec.CharKey('U'), GlassKeySpec.CharKey('I'),
+                GlassKeySpec.CharKey('O'), GlassKeySpec.CharKey('P'), GlassKeySpec.CharKey('['),
+                GlassKeySpec.CharKey(']')
+            ),
+            homeRow,
+            row4,
+            bottomRow
         )
     }
 }

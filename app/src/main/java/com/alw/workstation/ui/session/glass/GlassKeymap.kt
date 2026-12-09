@@ -25,6 +25,7 @@ object GlassKeymap {
     const val KEY_BACKSPACE = 14
     const val KEY_ENTER = 28
     const val KEY_SPACE = 57
+    const val KEY_CAPSLOCK = 58
     const val KEY_LEFT = 105
     const val KEY_UP = 103
     const val KEY_RIGHT = 106

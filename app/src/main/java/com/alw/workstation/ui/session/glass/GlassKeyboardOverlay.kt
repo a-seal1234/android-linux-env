@@ -91,8 +91,8 @@ fun GlassKeyboardOverlay(
     var kbLayout by remember {
         mutableStateOf(
             runCatching {
-                GlassKbLayout.valueOf(hudPrefs.getString("kb_layout", GlassKbLayout.SPLIT_MIRRORED.name)!!)
-            }.getOrDefault(GlassKbLayout.SPLIT_MIRRORED)
+                GlassKbLayout.valueOf(hudPrefs.getString("kb_layout", GlassKbLayout.SPLIT70.name)!!)
+            }.getOrDefault(GlassKbLayout.SPLIT70)
         )
     }
     var stickyTick by remember { mutableIntStateOf(0) }
@@ -131,7 +131,8 @@ fun GlassKeyboardOverlay(
         kbLayout = when (kbLayout) {
             GlassKbLayout.CLASSIC -> GlassKbLayout.SPLIT_THUMB
             GlassKbLayout.SPLIT_THUMB -> GlassKbLayout.SPLIT_MIRRORED
-            GlassKbLayout.SPLIT_MIRRORED -> GlassKbLayout.CLASSIC
+            GlassKbLayout.SPLIT_MIRRORED -> GlassKbLayout.SPLIT70
+            GlassKbLayout.SPLIT70 -> GlassKbLayout.CLASSIC
         }
         runCatching { hudPrefs.edit().putString("kb_layout", kbLayout.name).apply() }
     }
@@ -178,6 +179,7 @@ fun GlassKeyboardOverlay(
                                     GlassKbLayout.CLASSIC -> "⌨ classic"
                                     GlassKbLayout.SPLIT_THUMB -> "⌨ split"
                                     GlassKbLayout.SPLIT_MIRRORED -> "⌨ mirrored"
+                                    GlassKbLayout.SPLIT70 -> "⌨ split70"
                                 },
                                 onClick = { toggleKbLayout() }
                             )
