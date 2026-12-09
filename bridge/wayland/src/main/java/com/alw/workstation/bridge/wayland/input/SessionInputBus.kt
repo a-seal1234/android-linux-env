@@ -21,6 +21,15 @@ object SessionInputBus {
     @Volatile
     var keyEventDispatcher: ((KeyEvent) -> Boolean)? = null
 
+    /**
+     * TASK-062: invoked right after the session loses focus (next to the native
+     * modifier clear in [WaylandSurfaceView.updateSessionFocus]) so host-side
+     * synthetic latch state (e.g. the glass keyboard's sticky modifiers) can be
+     * released in lockstep with the C++ `clearKeyboardModifiers()` hygiene pass.
+     */
+    @Volatile
+    var onSessionFocusLost: (() -> Unit)? = null
+
     fun setSessionFocused(focused: Boolean) {
         isSessionFocused = focused
     }

@@ -11,7 +11,15 @@ enum class TouchMode {
     DIRECT_TOUCH,
 
     /** Full-screen relative trackpad; ideal for small IDE/desktop targets. */
-    TRACKPAD
+    TRACKPAD,
+
+    /**
+     * TASK-062 palm guard: finger touch frames are dropped entirely — nothing is
+     * forwarded to wl_touch/pointer/gesture dispatch, so a resting palm cannot
+     * generate phantom guest input. The physical mouse (SOURCE_MOUSE) and stylus
+     * (zwp_tablet_tool_v2) paths bypass this recognizer and are unaffected.
+     */
+    IGNORE
 }
 
 /**
@@ -113,6 +121,14 @@ class TouchGestureRecognizer(
         eventTimeMs: Long,
         pointers: List<TouchPoint>
     ) {
+        // TASK-062 IGNORE (palm guard): drop every finger frame without emitting
+        // anything; cancel any drag still held from a previous mode so a button
+        // can never stay latched across the switch.
+        if (mode == TouchMode.IGNORE) {
+            cancelActive()
+            return
+        }
+
         if (pointers.isEmpty()) {
             if (isCanceled || actionMasked == ACTION_CANCEL) {
                 cancelActive()

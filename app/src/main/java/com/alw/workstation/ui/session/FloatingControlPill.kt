@@ -89,6 +89,7 @@ fun FloatingControlPill(
     onToggleCtrl: (() -> Unit)? = null,
     touchMode: TouchMode = TouchMode.DIRECT_TOUCH,
     onSwitchTouchMode: ((TouchMode) -> Unit)? = null,
+    onToggleKeyboard: (() -> Unit)? = null,
     onDrag: ((Offset) -> Unit)? = null,
     modifier: Modifier = Modifier
 ) {
@@ -196,6 +197,13 @@ fun FloatingControlPill(
                             label = "CTRL",
                             active = ctrlLatched,
                             onClick = toggle
+                        )
+                    }
+                    onToggleKeyboard?.let { toggleKb ->
+                        HudPill(
+                            label = "⌨",
+                            active = false,
+                            onClick = toggleKb
                         )
                     }
                 }
@@ -342,6 +350,13 @@ fun FloatingControlPill(
                                 subLabel = "Relative cursor",
                                 isSelected = touchMode == TouchMode.TRACKPAD,
                                 onClick = { onSwitchTouchMode(TouchMode.TRACKPAD) },
+                                modifier = Modifier.weight(1f)
+                            )
+                            InputModeButton(
+                                label = "Ignore Touch",
+                                subLabel = "Palm guard (TASK-062)",
+                                isSelected = touchMode == TouchMode.IGNORE,
+                                onClick = { onSwitchTouchMode(TouchMode.IGNORE) },
                                 modifier = Modifier.weight(1f)
                             )
                         }

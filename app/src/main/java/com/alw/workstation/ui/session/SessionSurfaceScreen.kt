@@ -12,6 +12,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -29,8 +30,12 @@ import com.alw.workstation.bridge.wayland.InputDispatcher
 import com.alw.workstation.bridge.wayland.WaylandServerManager
 import com.alw.workstation.bridge.wayland.WaylandSurfaceView
 import com.alw.workstation.bridge.wayland.input.GestureAction
+import com.alw.workstation.bridge.wayland.input.SessionInputBus
 import com.alw.workstation.bridge.wayland.input.TouchMode
 import com.alw.workstation.ui.dashboard.DashboardViewModel
+import com.alw.workstation.ui.session.glass.GlassKeyboardOverlay
+import com.alw.workstation.ui.session.glass.GlassKeyEvent
+import com.alw.workstation.ui.session.glass.StickyModifiers
 
 @Composable
 fun SessionSurfaceScreen(
@@ -133,6 +138,59 @@ fun SessionSurfaceScreen(
     var pillOffsetX by remember { mutableFloatStateOf(hudPrefs.getFloat("pill_offset_x", 0f)) }
     var pillOffsetY by remember { mutableFloatStateOf(hudPrefs.getFloat("pill_offset_y", 0f)) }
 
+    // --- TASK-062: glass keyboard overlay + sticky modifiers -----------------
+    val sticky = remember { StickyModifiers() }
+    var overlayVisible by remember { mutableStateOf(false) }
+    // Single recompose trigger for every sticky-latch visual (pill CTRL
+    // highlight + overlay sticky keys share one controller).
+    var stickyTick by remember { mutableIntStateOf(0) }
+
+    fun dispatchStickyEvents(events: List<GlassKeyEvent>) {
+        if (events.isEmpty()) return
+        events.forEach { serverManager.sendKey(it.scanCode, it.isDown, it.metaState) }
+        stickyTick++
+    }
+
+    // 4-finger tap (TOGGLE_KEYBOARD) opens/folds the 3-panel overlay. Consuming
+    // the action here replaces the default Meta+K guest-OSK chord.
+    LaunchedEffect(inputDispatcher) {
+        inputDispatcher.onGestureAction = { action ->
+            if (action == GestureAction.TOGGLE_KEYBOARD) {
+                overlayVisible = !overlayVisible
+                true
+            } else {
+                false
+            }
+        }
+    }
+    DisposableEffect(inputDispatcher) {
+        onDispose { inputDispatcher.onGestureAction = null }
+    }
+
+    // Fold hides the overlay: release every sticky latch on the wire first so no
+    // synthetic modifier can linger in the guest.
+    LaunchedEffect(overlayVisible) {
+        if (!overlayVisible) {
+            dispatchStickyEvents(sticky.releaseAll())
+            sticky.reset()
+        }
+    }
+
+    // Session focus loss (notification shade, HyperOS key stealing, ...) clears
+    // native modifiers via WaylandSurfaceView; keep the synthetic latches in
+    // lockstep through the SessionInputBus hook.
+    DisposableEffect(sticky, serverManager) {
+        SessionInputBus.onSessionFocusLost = {
+            dispatchStickyEvents(sticky.releaseAll())
+            sticky.reset()
+        }
+        onDispose {
+            SessionInputBus.onSessionFocusLost = null
+            dispatchStickyEvents(sticky.releaseAll())
+            sticky.reset()
+        }
+    }
+
     fun clampOffsets(x: Float, y: Float, container: IntSize, pill: IntSize): Pair<Float, Float> {
         val minX = -((container.width - pill.width).coerceAtLeast(0)).toFloat()
         val maxY = ((container.height - pill.height).coerceAtLeast(0)).toFloat()
@@ -186,12 +244,21 @@ fun SessionSurfaceScreen(
             }
         )
 
-        var ctrlLatched by remember { mutableStateOf(false) }
         // Render scale presets; the session starts at native 1.0x.
         val renderScales = remember { listOf(0.5f, 0.75f, 0.85f, 1.0f) }
         var renderScaleIndex by remember { mutableIntStateOf(renderScales.lastIndex) }
         var touchMode by remember { mutableStateOf(inputDispatcher.touchMode) }
         val context = androidx.compose.ui.platform.LocalContext.current
+
+        // TASK-062: outside-area touch mode (TRACKPAD / IGNORE / DIRECT_TOUCH) —
+        // the user's persisted choice wins over the gestures.json default.
+        fun setOutsideMode(mode: TouchMode) {
+            touchMode = mode
+            inputDispatcher.touchMode = mode
+            runCatching {
+                hudPrefs.edit().putString("outside_touch_mode", mode.name).apply()
+            }
+        }
 
         androidx.compose.runtime.LaunchedEffect(state.activeProfile?.id) {
             val gestureFile = java.io.File(
@@ -202,6 +269,12 @@ fun SessionSurfaceScreen(
                 val cfg = com.alw.workstation.bridge.wayland.input.GestureConfig.loadFromFile(gestureFile)
                 inputDispatcher.configureGestures(cfg)
                 touchMode = cfg.defaultMode
+            }
+            hudPrefs.getString("outside_touch_mode", null)?.let { saved ->
+                runCatching { TouchMode.valueOf(saved) }.getOrNull()?.let { mode ->
+                    touchMode = mode
+                    inputDispatcher.touchMode = mode
+                }
             }
         }
 
@@ -242,16 +315,24 @@ fun SessionSurfaceScreen(
                     renderScaleIndex = (renderScaleIndex + 1) % renderScales.size
                     serverManager.setRenderScale(renderScales[renderScaleIndex])
                 },
-                ctrlLatched = ctrlLatched,
+                ctrlLatched = remember(stickyTick) { sticky.isHeld(StickyModifiers.MOD_CTRL) },
                 onToggleCtrl = {
-                    ctrlLatched = !ctrlLatched
-                    // KEY_LEFTCTRL (29) with META_CTRL_ON when latched.
-                    serverManager.sendKey(29, ctrlLatched, if (ctrlLatched) 0x1000 else 0)
+                    // TASK-062: shared sticky controller — the pill keeps a simple
+                    // 2-state toggle (latch / release), the glass keyboard overlay
+                    // exposes the full latch semantics (double-tap lock).
+                    val events = if (sticky.isHeld(StickyModifiers.MOD_CTRL)) {
+                        sticky.releaseModifier(StickyModifiers.MOD_CTRL)
+                    } else {
+                        sticky.tapModifier(StickyModifiers.MOD_CTRL)
+                    }
+                    dispatchStickyEvents(events)
                 },
                 touchMode = touchMode,
                 onSwitchTouchMode = { mode ->
-                    touchMode = mode
-                    inputDispatcher.touchMode = mode
+                    setOutsideMode(mode)
+                },
+                onToggleKeyboard = {
+                    overlayVisible = !overlayVisible
                 },
                 onDrag = { delta ->
                     val (cx, cy) = clampOffsets(
@@ -273,6 +354,26 @@ fun SessionSurfaceScreen(
                         pillOffsetY = cy
                     }
             )
+        }
+
+        // TASK-062: Liquid Glass 3-panel overlay — same Popup window pattern as the
+        // control pill so it floats above the punch-through SurfaceView; touches
+        // inside the popup never reach the guest surface.
+        if (overlayVisible) {
+            Popup(
+                alignment = Alignment.BottomCenter,
+                properties = PopupProperties(focusable = false)
+            ) {
+                GlassKeyboardOverlay(
+                    serverManager = serverManager,
+                    sticky = sticky,
+                    scaleDivisor = state.activeProfile?.display?.scaleFactor ?: 1.0f,
+                    hudPrefs = hudPrefs,
+                    outsideMode = touchMode,
+                    onOutsideModeChange = { mode -> setOutsideMode(mode) },
+                    onDismiss = { overlayVisible = false }
+                )
+            }
         }
     }
 }

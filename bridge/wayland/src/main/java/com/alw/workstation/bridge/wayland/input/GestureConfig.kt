@@ -24,6 +24,7 @@ data class GestureConfig(
                 val json = JSONObject(file.readText())
                 val mode = when (json.optString("mode", "").uppercase()) {
                     "TRACKPAD" -> TouchMode.TRACKPAD
+                    "IGNORE" -> TouchMode.IGNORE // TASK-062 palm guard
                     "DIRECT_TOUCH" -> TouchMode.DIRECT_TOUCH
                     else -> TouchMode.DIRECT_TOUCH
                 }

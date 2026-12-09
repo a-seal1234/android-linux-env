@@ -142,6 +142,9 @@ class WaylandSurfaceView @JvmOverloads constructor(
         if (wasFocused && !focused) {
             flushPendingMotion()
             serverManager?.clearKeyboardModifiers()
+            // TASK-062: let host-side synthetic latches (glass keyboard sticky
+            // modifiers) release in lockstep with the native modifier clear.
+            SessionInputBus.onSessionFocusLost?.invoke()
             if (hasPointerCapture()) {
                 releasePointerCapture()
             }
