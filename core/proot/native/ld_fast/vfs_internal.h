@@ -6,11 +6,15 @@
 #include <elf.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <grp.h>
 #include <limits.h>
+#include <linux/capability.h>
 #include <linux/openat2.h>
+#include <linux/seccomp.h>
 #include <mntent.h>
 #include <pthread.h>
 #include <pwd.h>
+#include <sched.h>
 #include <signal.h>
 #include <spawn.h>
 #include <ucontext.h>
@@ -22,6 +26,8 @@
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
+#include <sys/fsuid.h>
+#include <sys/inotify.h>
 #include <sys/ioctl.h>
 #include <termios.h>
 #include <sys/mman.h>
@@ -47,6 +53,37 @@
 #ifndef AT_FDCWD
 #define AT_FDCWD -100
 #endif
+
+/* TASK-057 Phase 1: namespace flags stripped from clone()/clone3 before the
+ * kernel sees them — the Android app domain cannot create namespaces, and
+ * unmasked clones die with SIGSYS/EPERM (Chromium-class sandboxed children).
+ * Mirrors the libnosandbox.c masking set (RiceShimGenerator.kt). <sched.h>
+ * provides these under _GNU_SOURCE; the #ifndef fallbacks keep the header
+ * self-sufficient on exotic libcs. */
+#ifndef CLONE_NEWUSER
+#define CLONE_NEWUSER 0x10000000
+#endif
+#ifndef CLONE_NEWNS
+#define CLONE_NEWNS 0x00020000
+#endif
+#ifndef CLONE_NEWPID
+#define CLONE_NEWPID 0x20000000
+#endif
+#ifndef CLONE_NEWNET
+#define CLONE_NEWNET 0x40000000
+#endif
+#ifndef CLONE_NEWIPC
+#define CLONE_NEWIPC 0x08000000
+#endif
+#ifndef CLONE_NEWUTS
+#define CLONE_NEWUTS 0x04000000
+#endif
+#ifndef CLONE_NEWCGROUP
+#define CLONE_NEWCGROUP 0x02000000
+#endif
+#define ALW_CLONE_NEW_MASK \
+    (CLONE_NEWUSER | CLONE_NEWNS | CLONE_NEWPID | CLONE_NEWNET | \
+     CLONE_NEWIPC | CLONE_NEWUTS | CLONE_NEWCGROUP)
 
 /* ============================================================================
  * Configuration & In-Memory Prefix Mount Table
@@ -162,6 +199,8 @@ extern int (*real_mkdir)(const char *, mode_t);
 extern int (*real_unlinkat)(int, const char *, int);
 extern int (*real_unlink)(const char *);
 extern int (*real_rmdir)(const char *);
+extern int (*real_truncate)(const char *, off_t);
+extern int (*real_inotify_add_watch)(int, const char *, uint32_t);
 extern int (*real_renameat)(int, const char *, int, const char *);
 extern int (*real_renameat2)(int, const char *, int, const char *, unsigned int);
 extern int (*real_rename)(const char *, const char *);
@@ -174,6 +213,8 @@ extern int (*real_mkostemp64)(char *, int);
 extern char *(*real_mkdtemp)(char *);
 extern int (*real_bind)(int, const struct sockaddr *, socklen_t);
 extern int (*real_connect)(int, const struct sockaddr *, socklen_t);
+extern int (*real_getsockname)(int, struct sockaddr *, socklen_t *);
+extern int (*real_getpeername)(int, struct sockaddr *, socklen_t *);
 extern ssize_t (*real_sendmsg)(int, const struct msghdr *, int);
 extern int (*real_getsockopt)(int, int, int, void *, socklen_t *);
 extern ssize_t (*real_sendto)(int, const void *, size_t, int, const struct sockaddr *, socklen_t);
@@ -186,6 +227,8 @@ extern int (*real_gethostbyname2_r)(const char *, int, struct hostent *, char *,
 extern struct hostent *(*real_gethostbyname)(const char *);
 extern struct hostent *(*real_gethostbyname2)(const char *, int);
 extern int (*real_prctl)(int, ...);
+extern int (*real_clone)(int (*)(void *), void *, int, void *, ...);
+extern int (*real_capset)(cap_user_header_t, const cap_user_data_t);
 extern int (*real_sigaction)(int, const struct sigaction *, struct sigaction *);
 typedef void (*alw_sighandler_t)(int);
 extern alw_sighandler_t (*real_signal)(int, alw_sighandler_t);
@@ -227,6 +270,10 @@ void resolve_host_symlink(const char *host_path, char *out, size_t outsz);
 const char *translate_path_follow(const char *path, char *buf, size_t bufsz);
 void reverse_translate_path(const char *host_path, char *out, size_t outsz);
 bool is_proc_self_exe(const char *path);
+/* TASK-057: true for /proc/{self,<pid>}/fd[/<n>] and /proc/{self,<pid>}/cwd —
+ * readlink targets whose kernel-resolved value is a HOST path needing
+ * reverse translation (path-leak guard). */
+bool is_proc_fd_or_cwd_path(const char *path);
 ssize_t handle_proc_self_exe(int dirfd, const char *pathname, char *buf, size_t bufsiz);
 
 /* Proc mount table helpers */

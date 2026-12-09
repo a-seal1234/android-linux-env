@@ -92,6 +92,53 @@ int bind(int sockfd, const struct sockaddr *addr, socklen_t addrlen) {
     return real_bind(sockfd, addr, addrlen);
 }
 
+/* TASK-057 Phase 1: AF_UNIX getsockname/getpeername reverse translation —
+ * symmetric with bind()/connect(): the kernel returns the HOST-translated
+ * sun_path; map it back to the guest path so guests never see the app-data
+ * rootfs prefix (matrix §7 getsockname/getpeername row). Abstract sockets
+ * (leading NUL) and non-path sockets pass through untouched; *addrlen is left
+ * as the kernel set it (PRoot parity — callers read sun_path as a C string). */
+static int alw_reverse_sockaddr_un(struct sockaddr *addr, socklen_t addrlen) {
+    if (!addr || addrlen < (socklen_t)sizeof(sa_family_t)) return 0;
+    if (addr->sa_family != AF_UNIX) return 0;
+    struct sockaddr_un *sun = (struct sockaddr_un *)addr;
+    if (sun->sun_path[0] != '/') return 0; /* abstract or non-path */
+    socklen_t max_path = addrlen - (socklen_t)offsetof(struct sockaddr_un, sun_path);
+    if (max_path > (socklen_t)sizeof(sun->sun_path)) {
+        max_path = (socklen_t)sizeof(sun->sun_path);
+    }
+    char orig[sizeof(sun->sun_path) + 1];
+    memcpy(orig, sun->sun_path, max_path);
+    orig[max_path] = '\0';
+    char guest[PATH_MAX];
+    reverse_translate_path(orig, guest, sizeof(guest));
+    size_t glen = strlen(guest);
+    if (glen >= sizeof(sun->sun_path)) return 0; /* unreachable: reverse shortens */
+    memcpy(sun->sun_path, guest, glen + 1);
+    if (max_path > glen + 1) {
+        memset(sun->sun_path + glen + 1, 0, (size_t)(max_path - glen - 1));
+    }
+    return 1;
+}
+
+int getsockname(int sockfd, struct sockaddr *addr, socklen_t *addrlen) {
+    resolve_syms();
+    int rc = real_getsockname ? real_getsockname(sockfd, addr, addrlen)
+                              : (int)raw_syscall6(SYS_getsockname, sockfd, (long)addr,
+                                                  (long)addrlen, 0, 0, 0);
+    if (rc == 0 && addrlen) alw_reverse_sockaddr_un(addr, *addrlen);
+    return rc;
+}
+
+int getpeername(int sockfd, struct sockaddr *addr, socklen_t *addrlen) {
+    resolve_syms();
+    int rc = real_getpeername ? real_getpeername(sockfd, addr, addrlen)
+                              : (int)raw_syscall6(SYS_getpeername, sockfd, (long)addr,
+                                                  (long)addrlen, 0, 0, 0);
+    if (rc == 0 && addrlen) alw_reverse_sockaddr_un(addr, *addrlen);
+    return rc;
+}
+
 /* ============================================================================
  * DNS nameserver redirect (Chromium / any libc resolver under LD_FAST).
  *
@@ -845,7 +892,10 @@ struct hostent *gethostbyname(const char *name) {
 }
 
 /* ============================================================================
- * Sandbox Bypass (unshare, setns, prctl(PR_SET_SECCOMP))
+ * Sandbox Bypass (unshare, setns, prctl(PR_SET_SECCOMP)) + TASK-057 Phase 1
+ * fake sandbox core: clone namespace masking, capset EPERM->success,
+ * seccomp fake-success, setgroups/setfsuid/setfsgid fake_id0 parity
+ * (matrix §5 clone row, §6 capset row, §12.4 rows 12/13)
  * ============================================================================ */
 
 int unshare(int flags) {
@@ -873,6 +923,61 @@ int prctl(int option, ...) {
         return 0;
     }
     return real_prctl(option, a2, a3, a4, a5);
+}
+
+/* TASK-057: clone() namespace-flag masking — mirrors the libnosandbox.c
+ * unshare() semantics (RiceShimGenerator.kt): strip CLONE_NEW* before the
+ * kernel sees them (the Android app domain cannot create namespaces;
+ * unmasked clones die with SIGSYS/EPERM and take Chromium-class sandboxed
+ * children down). Unlike unshare, a failed clone must NOT be faked as
+ * success — clone() returning 0 means "I am the child", so faking it in the
+ * parent would be catastrophic; other errors propagate honestly. glibc
+ * exports clone as a weak alias of __clone (PLT-interposable, guest nm -D
+ * verified); the child-side fn/arg trampoline lives in glibc, so without it
+ * we cannot honour fn/arg — fail honestly instead. */
+int clone(int (*fn)(void *), void *stack, int flags, void *arg, ...) {
+    resolve_syms();
+    va_list ap;
+    va_start(ap, arg);
+    void *ptid = va_arg(ap, void *);
+    void *tls = va_arg(ap, void *);
+    void *ctid = va_arg(ap, void *);
+    va_end(ap);
+    int masked = flags & ~ALW_CLONE_NEW_MASK;
+    if (!real_clone) {
+        errno = ENOSYS;
+        return -1;
+    }
+    return real_clone(fn, stack, masked, arg, ptid, tls, ctid);
+}
+
+/* TASK-057: capset EPERM->success (fake_id0 parity, matrix §12.3): the app
+ * domain holds no capabilities; capability-probing tools (systemd-adjacent,
+ * fakeroot-class) would otherwise abort on EPERM. */
+int capset(cap_user_header_t header, const cap_user_data_t data) {
+    resolve_syms();
+    int rc = real_capset ? real_capset(header, data)
+                         : (int)raw_syscall6(SYS_capset, (long)header, (long)data,
+                                             0, 0, 0, 0);
+    if (rc == -1 && errno == EPERM) return 0;
+    return rc;
+}
+
+/* TASK-057: seccomp(2) fake-success for the SET modes. Rationale: an
+ * app-installed filter would SIGSYS under the Android app domain (masked to
+ * -ENOSYS by the sigsys handler) and would collide with the Phase 2
+ * SECCOMP_RET_TRAP plan (matrix §10 Phase 2 — one router-gated filter per
+ * process). glibc exports no seccomp() wrapper (guest nm -D verified), so
+ * this PLT hook future-proofs the symbol path; raw/syscall() callers are
+ * covered by the syscall() dispatcher case in vfs_exec_syscall.c.
+ * Informational ops (SECCOMP_GET_ACTION_AVAIL / SECCOMP_GET_NOTIF_SIZES)
+ * pass through to the kernel. */
+int seccomp(unsigned int operation, unsigned int flags, const void *args) {
+    if (operation == SECCOMP_SET_MODE_STRICT ||
+        operation == SECCOMP_SET_MODE_FILTER) {
+        return 0;
+    }
+    return (int)raw_syscall6(SYS_seccomp, operation, flags, (long)args, 0, 0, 0);
 }
 
 /* TASK-049 audit: recvmsg interposer — logs SCM_RIGHTS fds arriving from
@@ -1010,6 +1115,13 @@ int setreuid(uid_t ruid, uid_t euid) { (void)ruid; (void)euid; return 0; }
 int setregid(gid_t rgid, gid_t egid) { (void)rgid; (void)egid; return 0; }
 int setresuid(uid_t ruid, uid_t euid, uid_t suid) { (void)ruid; (void)euid; (void)suid; return 0; }
 int setresgid(gid_t rgid, gid_t egid, gid_t sgid) { (void)rgid; (void)egid; (void)sgid; return 0; }
+/* TASK-057: complete the fake_id0 set* family (matrix §12.4 rows 12/13 —
+ * PRoot fake_id0 overrides/emulates these; LD_FAST fakes success like the
+ * setuid family above). Prototypes: <grp.h> setgroups, <sys/fsuid.h>
+ * setfsuid/setfsgid (glibc declares both as int-returning). */
+int setgroups(size_t size, const gid_t *list) { (void)size; (void)list; return 0; }
+int setfsuid(uid_t uid) { (void)uid; return 0; }
+int setfsgid(gid_t gid) { (void)gid; return 0; }
 
 int getpwuid_r(uid_t uid, struct passwd *pwd, char *buf, size_t buflen, struct passwd **result) {
     resolve_syms();

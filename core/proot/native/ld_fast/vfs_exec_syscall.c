@@ -785,7 +785,70 @@ long syscall(long number, ...) {
                 return (long)handle_proc_self_exe((int)a1, p, (char *)a3, (size_t)a4);
             }
             const char *tp = (p && p[0] == '/') ? translate_path(p, buf, sizeof(buf)) : p;
-            return real_syscall(number, a1, tp, a3, a4, a5, a6);
+            long n = real_syscall(number, a1, tp, a3, a4, a5, a6);
+            /* TASK-057: /proc/{self,<pid>}/{fd/<n>,cwd} targets resolve to host
+             * paths; reverse-translate so the app-data prefix never leaks
+             * (mirrors the PLT readlinkat hook in vfs_fs_stat.c). */
+            if (n > 0 && is_proc_fd_or_cwd_path(p)) {
+                char tmp[PATH_MAX + 1];
+                if ((size_t)n < sizeof(tmp)) {
+                    memcpy(tmp, (char *)a3, (size_t)n);
+                    tmp[n] = '\0';
+                    char vpath[PATH_MAX];
+                    reverse_translate_path(tmp, vpath, sizeof(vpath));
+                    size_t vlen = strlen(vpath);
+                    if (vlen <= (size_t)n) {
+                        memcpy((char *)a3, vpath, vlen);
+                        return (long)vlen;
+                    }
+                }
+            }
+            return n;
+        }
+#ifdef __aarch64__
+        /* TASK-057: arm64 kernel clone ABI (CONFIG_CLONE_BACKWARDS, generic
+         * wrapper in kernel/fork.c): (flags, newsp, parent_tid, tls,
+         * child_tid) — flags is arg0. Mask the namespace flags before the
+         * kernel sees them (libnosandbox.c semantics). x86_64 passes fn to
+         * the kernel instead — this .so ships aarch64-only, hence the guard. */
+        case SYS_clone: {
+            int masked = ((int)a1) & ~ALW_CLONE_NEW_MASK;
+            if (masked != (int)a1) a1 = masked;
+            return real_syscall(number, a1, a2, a3, a4, a5, a6);
+        }
+#endif
+        case SYS_clone3: {
+            /* struct clone_args.flags is the first __aligned_u64 member
+             * (uapi-stable, versioned by size). Mask on a private copy —
+             * never mutate the caller's struct. glibc exports no clone3
+             * wrapper, so this dispatcher case is the effective coverage. */
+            __attribute__((aligned(8))) unsigned char local[256];
+            if (a1 && (size_t)a2 <= sizeof(local)) {
+                memcpy(local, (const void *)a1, (size_t)a2);
+                uint64_t *flagsp = (uint64_t *)local;
+                uint64_t keep = (uint64_t)(~(uint32_t)ALW_CLONE_NEW_MASK);
+                uint64_t masked = *flagsp & keep;
+                if (masked != *flagsp) {
+                    *flagsp = masked;
+                    return real_syscall(number, (long)local, a2, a3, a4, a5, a6);
+                }
+            }
+            return real_syscall(number, a1, a2, a3, a4, a5, a6);
+        }
+        case SYS_capset: {
+            long rc = real_syscall(number, a1, a2, a3, a4, a5, a6);
+            /* fake_id0 parity (matrix §12.3): EPERM -> success. */
+            if (rc == -1 && errno == EPERM) return 0;
+            return rc;
+        }
+        case SYS_seccomp: {
+            /* TASK-057: fake-success for the SET modes (see the PLT seccomp
+             * hook in vfs_net_dns.c for the rationale). */
+            if ((unsigned int)a1 == SECCOMP_SET_MODE_STRICT ||
+                (unsigned int)a1 == SECCOMP_SET_MODE_FILTER) {
+                return 0;
+            }
+            return real_syscall(number, a1, a2, a3, a4, a5, a6);
         }
         case SYS_execve: {
             return (long)execve((const char *)a1, (char *const *)a2, (char *const *)a3);

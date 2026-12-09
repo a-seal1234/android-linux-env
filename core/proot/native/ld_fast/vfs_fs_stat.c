@@ -1137,6 +1137,52 @@ int chroot(const char *path) {
     return -1;
 }
 
+/* ============================================================================
+ * TASK-057 Phase 1: truncate + inotify_add_watch path translation
+ * (matrix §4 truncate row + §12.4 row 2: PRoot intercepts truncate/truncate64
+ * and inotify_add_watch with path translation; ftruncate stays fd-based by
+ * design — the fd is already bound to the translated file)
+ * ============================================================================ */
+
+int truncate(const char *path, off_t length) {
+    if (__builtin_expect(!g_initialized || g_in_init, 0)) {
+        return (int)raw_syscall6(SYS_truncate, (long)path, (long)length, 0, 0, 0, 0);
+    }
+    resolve_syms();
+    char buf[PATH_MAX];
+    const char *tpath = (path && path[0] == '/')
+                            ? translate_path(path, buf, sizeof(buf))
+                            : path;
+    return real_truncate ? real_truncate(tpath, length)
+                         : (int)raw_syscall6(SYS_truncate, (long)tpath, (long)length,
+                                             0, 0, 0, 0);
+}
+
+/* 64-bit targets: off64_t == off_t and the truncate64 syscall number equals
+ * truncate (asm-generic __NR3264_truncate); glibc does not even export
+ * truncate64 on 64-bit (guest nm -D verified). Define the hook anyway so
+ * stray references resolve through the translation. */
+int truncate64(const char *path, off64_t length) {
+    return truncate(path, (off_t)length);
+}
+
+int inotify_add_watch(int fd, const char *pathname, uint32_t mask) {
+    if (__builtin_expect(!g_initialized || g_in_init, 0)) {
+        return (int)raw_syscall6(SYS_inotify_add_watch, fd, (long)pathname, mask,
+                                 0, 0, 0);
+    }
+    resolve_syms();
+    char buf[PATH_MAX];
+    const char *tpath = (pathname && pathname[0] == '/')
+                            ? ((mask & IN_DONT_FOLLOW)
+                                   ? translate_path(pathname, buf, sizeof(buf))
+                                   : translate_path_follow(pathname, buf, sizeof(buf)))
+                            : pathname;
+    return real_inotify_add_watch ? real_inotify_add_watch(fd, tpath, mask)
+                                  : (int)raw_syscall6(SYS_inotify_add_watch, fd,
+                                                      (long)tpath, mask, 0, 0, 0);
+}
+
 ssize_t readlinkat(int dirfd, const char *pathname, char *buf, size_t bufsiz) {
     if (__builtin_expect(!g_initialized || g_in_init, 0)) {
         return (ssize_t)raw_syscall6(SYS_readlinkat, dirfd, (long)pathname, (long)buf, (long)bufsiz, 0, 0);
@@ -1148,7 +1194,26 @@ ssize_t readlinkat(int dirfd, const char *pathname, char *buf, size_t bufsiz) {
     const char *tpath = (pathname && pathname[0] == '/')
                             ? translate_path(pathname, tbuf, sizeof(tbuf))
                             : pathname;
-    return (ssize_t)raw_syscall6(SYS_readlinkat, dirfd, (long)tpath, (long)buf, (long)bufsiz, 0, 0);
+    ssize_t n = (ssize_t)raw_syscall6(SYS_readlinkat, dirfd, (long)tpath, (long)buf, (long)bufsiz, 0, 0);
+    /* TASK-057: /proc/{self,<pid>}/{fd/<n>,cwd} targets resolve to host paths;
+     * reverse-translate so the app-data prefix never leaks into the guest.
+     * reverse_translate_path() only ever shortens (prefix strip), so the
+     * guest result always fits the original bufsiz. */
+    if (n > 0 && is_proc_fd_or_cwd_path(pathname)) {
+        char tmp[PATH_MAX + 1];
+        if ((size_t)n < sizeof(tmp)) {
+            memcpy(tmp, buf, (size_t)n);
+            tmp[n] = '\0';
+            char vpath[PATH_MAX];
+            reverse_translate_path(tmp, vpath, sizeof(vpath));
+            size_t vlen = strlen(vpath);
+            if (vlen <= (size_t)n) {
+                memcpy(buf, vpath, vlen);
+                return (ssize_t)vlen;
+            }
+        }
+    }
+    return n;
 }
 
 ssize_t readlink(const char *pathname, char *buf, size_t bufsiz) {

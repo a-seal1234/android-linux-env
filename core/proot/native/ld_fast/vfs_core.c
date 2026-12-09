@@ -77,6 +77,8 @@ int (*real_mkdir)(const char *, mode_t) = NULL;
 int (*real_unlinkat)(int, const char *, int) = NULL;
 int (*real_unlink)(const char *) = NULL;
 int (*real_rmdir)(const char *) = NULL;
+int (*real_truncate)(const char *, off_t) = NULL;
+int (*real_inotify_add_watch)(int, const char *, uint32_t) = NULL;
 int (*real_renameat)(int, const char *, int, const char *) = NULL;
 int (*real_renameat2)(int, const char *, int, const char *, unsigned int) = NULL;
 int (*real_rename)(const char *, const char *) = NULL;
@@ -89,6 +91,8 @@ int (*real_mkostemp64)(char *, int) = NULL;
 char *(*real_mkdtemp)(char *) = NULL;
 int (*real_bind)(int, const struct sockaddr *, socklen_t) = NULL;
 int (*real_connect)(int, const struct sockaddr *, socklen_t) = NULL;
+int (*real_getsockname)(int, struct sockaddr *, socklen_t *) = NULL;
+int (*real_getpeername)(int, struct sockaddr *, socklen_t *) = NULL;
 ssize_t (*real_sendmsg)(int, const struct msghdr *, int) = NULL;
 int (*real_getsockopt)(int, int, int, void *, socklen_t *) = NULL;
 ssize_t (*real_sendto)(int, const void *, size_t, int, const struct sockaddr *, socklen_t) = NULL;
@@ -105,6 +109,8 @@ int (*real_gethostbyname2_r)(const char *, int, struct hostent *, char *, size_t
 struct hostent *(*real_gethostbyname)(const char *) = NULL;
 struct hostent *(*real_gethostbyname2)(const char *, int) = NULL;
 int (*real_prctl)(int, ...) = NULL;
+int (*real_clone)(int (*)(void *), void *, int, void *, ...) = NULL;
+int (*real_capset)(cap_user_header_t, const cap_user_data_t) = NULL;
 int (*real_sigaction)(int, const struct sigaction *, struct sigaction *) = NULL;
 alw_sighandler_t (*real_signal)(int, alw_sighandler_t) = NULL;
 int (*real_sigprocmask)(int, const sigset_t *, sigset_t *) = NULL;
@@ -198,6 +204,8 @@ void resolve_syms(void) {
     real_unlinkat = dlsym(RTLD_NEXT, "unlinkat");
     real_unlink = dlsym(RTLD_NEXT, "unlink");
     real_rmdir = dlsym(RTLD_NEXT, "rmdir");
+    real_truncate = dlsym(RTLD_NEXT, "truncate");
+    real_inotify_add_watch = dlsym(RTLD_NEXT, "inotify_add_watch");
     real_renameat = dlsym(RTLD_NEXT, "renameat");
     real_renameat2 = dlsym(RTLD_NEXT, "renameat2");
     real_rename = dlsym(RTLD_NEXT, "rename");
@@ -207,6 +215,8 @@ void resolve_syms(void) {
     real_mkdtemp = dlsym(RTLD_NEXT, "mkdtemp");
     real_bind = dlsym(RTLD_NEXT, "bind");
     real_connect = dlsym(RTLD_NEXT, "connect");
+    real_getsockname = dlsym(RTLD_NEXT, "getsockname");
+    real_getpeername = dlsym(RTLD_NEXT, "getpeername");
     real_sendmsg = dlsym(RTLD_NEXT, "sendmsg");
     real_getsockopt = dlsym(RTLD_NEXT, "getsockopt");
     real_sendto = dlsym(RTLD_NEXT, "sendto");
@@ -219,6 +229,8 @@ void resolve_syms(void) {
     real_gethostbyname = dlsym(RTLD_NEXT, "gethostbyname");
     real_gethostbyname2 = dlsym(RTLD_NEXT, "gethostbyname2");
     real_prctl = dlsym(RTLD_NEXT, "prctl");
+    real_clone = dlsym(RTLD_NEXT, "clone");
+    real_capset = dlsym(RTLD_NEXT, "capset");
     real_sigaction = dlsym(RTLD_NEXT, "sigaction");
     real_signal = dlsym(RTLD_NEXT, "signal");
     real_sigprocmask = dlsym(RTLD_NEXT, "sigprocmask");
@@ -681,6 +693,38 @@ bool is_proc_self_exe(const char *path) {
     char pid_exe[64];
     snprintf(pid_exe, sizeof(pid_exe), "/proc/%d/exe", (int)getpid());
     return strcmp(path, pid_exe) == 0;
+}
+
+/* TASK-057 Phase 1: /proc/{self,<pid>}/fd[/<n>] and /proc/{self,<pid>}/cwd
+ * readlink targets resolve to HOST paths (the kernel returns the real
+ * symlink target), leaking the app-data rootfs prefix into the guest
+ * (matrix §4 "/proc/self/fd", "/proc/self/cwd" row). The readlink hooks
+ * reverse-translate such results; this predicate gates that step. Matches
+ * exactly: /proc/self/fd, /proc/<pid>/fd, /proc/self/fd/<n>,
+ * /proc/<pid>/fd/<n>, /proc/self/cwd, /proc/<pid>/cwd (n = decimal digits).
+ * /proc/self/fdinfo, /proc/<pid>/exe and /proc/<pid>/ns/ subtrees do NOT
+ * match. */
+bool is_proc_fd_or_cwd_path(const char *path) {
+    if (!path || strncmp(path, "/proc/", 6) != 0) return false;
+    const char *p = path + 6;
+    if (strncmp(p, "self", 4) == 0) {
+        p += 4;
+    } else {
+        if ((*p < '0') || (*p > '9')) return false;
+        while ((*p >= '0') && (*p <= '9')) p++;
+    }
+    if (*p != '/') return false;
+    p++;
+    if (strncmp(p, "fd", 2) == 0) {
+        p += 2;
+        if (*p == '\0') return true; /* the fd directory itself */
+        if (*p != '/') return false; /* e.g. fdinfo — not our concern */
+        p++;
+        if ((*p < '0') || (*p > '9')) return false;
+        while ((*p >= '0') && (*p <= '9')) p++;
+        return (*p == '\0');
+    }
+    return (strncmp(p, "cwd", 3) == 0) && (p[3] == '\0');
 }
 
 ssize_t handle_proc_self_exe(int dirfd, const char *pathname, char *buf, size_t bufsiz) {
