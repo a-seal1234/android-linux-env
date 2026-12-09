@@ -11,6 +11,16 @@ typedef enum {
     EXEC_KIND_SHEBANG
 } exec_kind_t;
 
+/* TASK-059: Bun-class basenames — the raw inline `svc #0` callers the Phase 2
+ * seccomp trap exists for (matrix §8/§10; TASK-055 addendum split-brain). */
+static bool alw_is_bun_class_name(const char *path) {
+    if (!path) return false;
+    const char *base = strrchr(path, '/');
+    base = base ? base + 1 : path;
+    return strcmp(base, "opencode") == 0 || strcmp(base, "bun") == 0 ||
+           strcmp(base, "bunx") == 0;
+}
+
 static exec_kind_t inspect_executable(const char *host_path, char *interp_out, size_t interp_sz,
                                       char *shebang_arg, size_t arg_sz) {
     int fd = real_openat(AT_FDCWD, host_path, O_RDONLY | O_CLOEXEC);
@@ -65,15 +75,14 @@ static exec_kind_t inspect_executable(const char *host_path, char *interp_out, s
             }
         }
         close(fd);
-        if (has_pt_interp) {
-            /* Bun/Zig single-file binaries (e.g. opencode) issue inline svc #0
-             * statx/openat syscalls that bypass LD_PRELOAD; route via PRoot. */
-            const char *base = strrchr(host_path, '/');
-            base = base ? base + 1 : host_path;
-            if (strcmp(base, "opencode") == 0 || strcmp(base, "bun") == 0 || strcmp(base, "bunx") == 0) {
-                return EXEC_KIND_STATIC_ELF;
-            }
-        }
+        /* TASK-059: the former forced EXEC_KIND_STATIC_ELF for the Bun class
+         * (opencode/bun/bunx -> static_proot) is removed. Phase 2's seccomp
+         * RET_TRAP trap translates their inline svc #0 syscalls natively
+         * (route_exec auto-enables ALW_LD_FAST_SECCOMP for the class), so
+         * the class takes the standard native loader branch. Device-verified
+         * precondition (2026-12-09): /usr/bin/opencode (218 MB) is ET_EXEC
+         * WITH PT_INTERP -> natural EXEC_KIND_DYNAMIC_ELF classification.
+         * The static_proot branch itself stays for genuinely static ELFs. */
         return has_pt_interp ? EXEC_KIND_DYNAMIC_ELF : EXEC_KIND_STATIC_ELF;
     }
 
@@ -176,7 +185,8 @@ static void strip_guest_preload(const char *val, char *out, size_t outsz) {
     free(copy);
 }
 
-static char **build_env_for_exec(char *const envp[], const char *virtual_exe, bool strip_preload) {
+static char **build_env_for_exec(char *const envp[], const char *virtual_exe,
+                                 bool strip_preload, bool bun_class) {
     size_t count = 0;
     if (envp) {
         while (envp[count]) count++;
@@ -187,7 +197,7 @@ static char **build_env_for_exec(char *const envp[], const char *virtual_exe, bo
 
     bool has_preload = false, has_root = false, has_fakefs = false;
     bool has_rt = false, has_ld = false, has_proot = false;
-    bool has_libpath = false;
+    bool has_libpath = false, has_seccomp = false;
 
     size_t out = 0;
     for (size_t i = 0; i < count; i++) {
@@ -209,6 +219,7 @@ static char **build_env_for_exec(char *const envp[], const char *virtual_exe, bo
         else if (strncmp(envp[i], "ALW_LD_FAST_RUNTIME=", 20) == 0) has_rt = true;
         else if (strncmp(envp[i], "ALW_LD_FAST_LD=", 15) == 0) has_ld = true;
         else if (strncmp(envp[i], "ALW_PROOT_BIN=", 14) == 0) has_proot = true;
+        else if (strncmp(envp[i], "ALW_LD_FAST_SECCOMP=", 21) == 0) has_seccomp = true;
         else if (strncmp(envp[i], "LD_LIBRARY_PATH=", 16) == 0) {
             has_libpath = true;
             if (strip_preload) {
@@ -261,6 +272,14 @@ static char **build_env_for_exec(char *const envp[], const char *virtual_exe, bo
     if (!has_proot && g_proot_path[0]) {
         snprintf(tmp, sizeof(tmp), "ALW_PROOT_BIN=%s", g_proot_path);
         new_env[out++] = strdup(tmp);
+    }
+    /* TASK-059: Bun-class auto-enable of the Phase 2 seccomp trap — fills
+     * the UNSET case only; an explicit caller value (incl. =0) always wins
+     * (the gate in vfs_seccomp.c is strict strcmp(e,"1")). Not injected on
+     * the static-proot route: that child is bionic lib_proot.so (VFS preload
+     * stripped) and proot translates via ptrace anyway. */
+    if (bun_class && !strip_preload && !has_seccomp) {
+        new_env[out++] = strdup("ALW_LD_FAST_SECCOMP=1");
     }
     if (strip_preload && g_fakefs_root[0]) {
         /* The static-proot fallback runs Android's lib_proot.so from /data/data,
@@ -418,7 +437,12 @@ static int route_exec(const char *pathname, char *const argv[], char *const envp
     }
 
     bool is_static_proot = (kind == EXEC_KIND_STATIC_ELF && g_proot_path[0]);
-    char **new_env = build_env_for_exec(envp, virtual_buf, is_static_proot);
+    /* TASK-059: Bun-class targets auto-enable the Phase 2 seccomp trap (see
+     * build_env_for_exec). A statically-linked Bun binary (no PT_INTERP)
+     * keeps the proot route — proot translates via ptrace, the trap adds
+     * nothing there. */
+    bool bun_class = alw_is_bun_class_name(effective_path) && !is_static_proot;
+    char **new_env = build_env_for_exec(envp, virtual_buf, is_static_proot, bun_class);
     if (!new_env) {
         errno = ENOMEM;
         return -1;

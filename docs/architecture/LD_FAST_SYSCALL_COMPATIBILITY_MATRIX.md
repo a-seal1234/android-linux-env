@@ -236,7 +236,11 @@ Source refs are `file:line` against the audited revision (see §8 for the audit 
 | `alw-ahb.sock` Zero-Copy AHB pool | N/A (PRoot path has no pool client; host server started regardless) | **Covered** — client `vfs_dri.c:496–649` (`ALW_AHB_POOL` kill switch `:515–523`, `ALW_AHB_DEBUG` `:528–550`, `ALW_AHB_SOCKET` connect through UDS translation `:563–576`, SCM_RIGHTS fd receipt `:596–604`); host pool server + `presentAhbDirectScanout` in `wayland_bridge` (TASK-049; `ALW_AHB_SOCKET` exported `ProotRunner.kt:391`); phase-3 verified 600/600 pooled frames, zero mmap fallback | 2–7 ms/frame CPU `mmap`+`glTexSubImage2D` upload eliminated; tearing guard via v2 release | — |
 | `libtva_drm_shim_wayland.so` (termux-va libdrm interposer) | N/A under bare PRoot; mirrored for isolated PRoot spawns (`ProotRunner.kt:317–338`, TASK-054) | **Covered (global LD_PRELOAD)** — appended strictly after `libvfs_preload.so` when present, `LdFastRunner.kt:195–212` (TASK-048 Phase 4); termux-va env `LIBVA_DRIVER_NAME=termuxva`, `TERMUX_VA_BRIDGE=1`, `TERMUX_VA_GPU_BACKEND=kgsl`, `TERMUX_VA_SOCKET=/tmp/termux-va/termux-va.sock`, `MOZ_DRM_DEVICE=/dev/kgsl-3d0` `:108–121` | `vainfo`/ffmpeg/mpv/kdenlive/Firefox HW decode+encode via host `AMediaCodec` daemon (14128-capability profile, TASK-054 round 4); isolated PRoot spawn parity fix (TASK-054: `ProotRunner` previously dropped the wrapper's preload) | — |
 | `/proc/bus/pci` (gfxtest pre-check) | Partial (FakeFS staging + binds) | **Covered (conditional overlay)** — `vfs_core.c:445–474` (TASK-054 round 4) | Firefox HW-decode blocklist chain (`pcilib: Cannot open /proc/bus/pci/devices` → exit 1 → `FEATURE_FAILURE_GLXTEST_FAILED`) | — |
-| **Raw inline `svc #0` — Bun / `opencode`** | Full (ptrace intercepts everything — why opencode works under PRoot) | **Closed (TASK-058)** — selective `SECCOMP_RET_TRAP\|0x5646` filter inside `libvfs_preload` (`vfs_seccomp.c`), env-gated `ALW_LD_FAST_SECCOMP=1`; SIGSYS disambiguation in `sigsys_enosys_handler` (`vfs_core.c:259–279`): magic → `vfs_seccomp_dispatch` (async-signal-safe: translate path args, raw-execute via `vfs_raw_syscall6`, forge `regs[0]`; no pc adjustment — kernel 6.6.118 saves PC=SVC+4, device-measured), other SIGSYS keeps `-ENOSYS`. Split-brain proven + fixed on-device: `=1` Probe A 48/48 + Probe B `opencode --version` RC=0 without `lib_proot.so`; `=0` reproduces `PlatformError: AlreadyExists` (TASK-055 addendum §3) | Tablet-side `opencode` agent (the dependency that forces PRoot fallback today); any Bun-compiled CLI | **Done (TASK-058)** — trap set = 20-nr path/result set (§10 Phase 2); router auto-enable for the Bun class (`vfs_exec_syscall.c:68–76` basename gate) + `static_proot` kill-switch retirement is the remaining product follow-up |
+| **Raw inline `svc #0` — Bun / `opencode`** | Full (ptrace intercepts everything — why opencode works under PRoot) | **Closed (TASK-058)** — selective `SECCOMP_RET_TRAP\|0x5646` filter inside `libvfs_preload` (`vfs_seccomp.c`), env-gated `ALW_LD_FAST_SECCOMP=1`; SIGSYS disambiguation in `sigsys_enosys_handler` (`vfs_core.c:259–279`): magic → `vfs_seccomp_dispatch` (async-signal-safe: translate path args, raw-execute via `vfs_raw_syscall6`, forge `regs[0]`; no pc adjustment — kernel 6.6.118 saves PC=SVC+4, device-measured), other SIGSYS keeps `-ENOSYS`. Split-brain proven + fixed on-device: `=1` Probe A 48/48 + Probe B `opencode --version` RC=0 without `lib_proot.so`; `=0` reproduces `PlatformError: AlreadyExists` (TASK-055 addendum §3) | Tablet-side `opencode` agent (the dependency that forces PRoot fallback today); any Bun-compiled CLI | **Done (TASK-058/059)** — trap set = 20-nr path/result set (§10 Phase 2); router auto-enable
+ landed (TASK-059: `vfs_exec_syscall.c:14–22,276–283,440–445` — Bun-class execs get
+`ALW_LD_FAST_SECCOMP=1` injected unless explicitly set to 0; forced `static_proot` fallback
+ retired for the class, branch retained for genuinely static ELFs); `opencode serve` LISTEN
+ verified natively (TASK-059 evidence §6) |
 | Raw inline `svc #0` — Go runtime | Full | **Partial** — `syscall()` users covered (`vfs_exec_syscall.c:715`); Go's own runtime asm syscalls (e.g. `getdents64`, some `futex`/`rt_sig*` paths) bypass PLT hooks | Go CLIs that stat/enumerate guest paths may see host views | TASK-058 trap set available (`ALW_LD_FAST_SECCOMP=1`); `getdents64`/futex additions + per-app audit remain (§10 Phase 2) |
 | Raw inline `svc #0` — Rust (`libc::syscall`, `std` fs ops) | Full | **Partial** — `libc::syscall()` covered via the `syscall()` hook; `std::fs` on musl-style static builds or inline-asm callers bypass | Rust CLIs (some tooling) | TASK-058 trap set available (`ALW_LD_FAST_SECCOMP=1`); extend trap set per observed callers |
 | glibc `libresolv` stub resolver | Full | **Bypassed by inline svc** — `vfs_net_dns.c:96–111,225–239` | Chromium/Electron DNS (AsyncDns workaround in place, `RiceShimGenerator.kt:512–525`) | Phase 2 or keep workaround |
@@ -312,10 +316,13 @@ Close the hookable gaps identified in §4–§7 (all PLT-level, no seccomp neede
 
 ### Phase 2 — selective `SECCOMP_RET_TRAP` → SIGSYS for inline `svc` / opencode
 
-**Done (TASK-058, 2026-12-09)** — `vfs_seccomp.c` + `vfs_core.c` disambiguation; env-gated
-`ALW_LD_FAST_SECCOMP=1`; on-device verified (Probe A 48/48 raw-svc, Probe B `opencode
---version` RC=0 without `lib_proot.so`). Evidence:
-`docs/tasks/TASK-058/evidence/task-058-phase2-seccomp-trap-2026-12-09.md`.
+**Done (TASK-058, 2026-12-09; router auto-enable + serve parity TASK-059, 2026-12-09)** —
+`vfs_seccomp.c` + `vfs_core.c` disambiguation; env-gated `ALW_LD_FAST_SECCOMP=1`; on-device
+verified (Probe A 48/48 raw-svc, Probe B `opencode --version` RC=0 without `lib_proot.so`).
+TASK-059: exec router auto-enables the trap for the Bun class and the forced PRoot fallback
+is retired for it. Evidence:
+`docs/tasks/TASK-058/evidence/task-058-phase2-seccomp-trap-2026-12-09.md`,
+`docs/tasks/TASK-059/evidence/task-059-phase2b-router-autoenable-2026-12-09.md`.
 
 Borrow chroot-ng's technique **inside `libvfs_preload`** (no chroot-ng adoption), per the
 TASK-055 hybrid note (`opencode-native-ldfast-probe-2026-12-08.md` §0, §4):
@@ -330,9 +337,10 @@ TASK-055 hybrid note (`opencode-native-ldfast-probe-2026-12-08.md` §0, §4):
    `utimensat`(88), `statfs`(43), `chdir`(49), `truncate`(45), `getcwd`(17), `readlinkat`(78).
    Deliberate deviations from the planned list: `getdents64`/xattr/`inotify_add_watch` omitted
    (dirent names are basenames — nothing to translate; xattr/inotify have PLT hooks and no
-   observed raw callers — add on demand). Router auto-enable for the Bun class
-   (`vfs_exec_syscall.c:68–76` basename check) remains the product follow-up; env opt-in is
-   the second gate as planned.
+   observed raw callers — add on demand). ~~Router auto-enable for the Bun class~~ **Done (TASK-059)** — `route_exec` injects
+    `ALW_LD_FAST_SECCOMP=1` for the Bun-class basenames (`vfs_exec_syscall.c:14–22,276–283,440–445`),
+    filling the unset case only (explicit user `=0` wins); env opt-in remains the second gate
+    as planned.
 2. ~~Extend the existing SIGSYS handler~~ **Done** — `sigsys_enosys_handler`
    (`vfs_core.c:259–279`): `si_code == SYS_SECCOMP && si_errno == VFS_TRAP_MAGIC` →
    `vfs_seccomp_dispatch`; any other SIGSYS keeps `regs[0] = -ENOSYS`. All three handler
@@ -343,20 +351,25 @@ TASK-055 hybrid note (`opencode-native-ldfast-probe-2026-12-08.md` §0, §4):
    `symlinkat` translates linkpath only (target verbatim — PLT parity).
 3. Install per-Bun-child, not globally: seccomp filters are inherited across fork/exec, so the
    trap must attach at the Bun process (and its children) only; overhead stays on trapped
-   syscalls. **Status:** install happens in the preload constructor (per-process, inherited
-   down the tree — correct for the Bun class which spawns children from the trapped process);
-   env gate keeps it opt-in per session until the router flip.
-4. Retire the `static_proot` forced fallback for the Bun class (`vfs_exec_syscall.c:68–76,
-   467–517`) once native execution is proven; keep the branch as a kill-switch
-   (`ALW_BUN_NATIVE=0` style) until on-device parity. **Status:** native parity proven
-   (TASK-058 Probe B); router flip + kill-switch rename is the remaining product follow-up.
+   syscalls. **Done (TASK-058/059)** — install happens in the preload constructor (per-process,
+   inherited down the tree — correct for the Bun class which spawns children from the trapped
+   process); the router flip (TASK-059) makes it automatic for the Bun class, the env gate
+   keeps every other process opt-in.
+4. ~~Retire the `static_proot` forced fallback for the Bun class~~ **Done (TASK-059)** —
+   the forced `EXEC_KIND_STATIC_ELF` block is removed (`vfs_exec_syscall.c:78–86`); opencode
+   is ET_EXEC **with PT_INTERP** (device-verified) → natural `EXEC_KIND_DYNAMIC_ELF` →
+   native loader branch (`branch=loader` trace witnessed). The `static_proot` branch itself
+   is retained for genuinely static ELFs (kill-switch preserved).
 
 **Exit criteria (status):** `opencode --version` native (loader-direct, no `lib_proot.so`
-child) RC=0 with zero `EEXIST` split-brain traces — **met (TASK-058, Probe B)**;
-`opencode serve` long-running parity — remaining follow-up; `ALW_EXEC_TRACE` shows
-`branch=loader`/`direct` for the Bun class — pending the router flip (item 4); glibc-resolver
-bypass either trapped or documented as AsyncDns-permanent (AsyncDns workaround in place,
-§8); re-test chroot-ng only after an upstream `ul_exec` fix (separate track).
+child) RC=0 with zero `EEXIST` split-brain traces — **met (TASK-058 Probe B; TASK-059 Probe A
+via the router, auto-enabled)**; `opencode serve` native — **met (TASK-059 Probe B: LISTEN
+externally verified, `Seccomp: 2` in the server process, clean kill; the HTTP-response leg is
+blocked by a device-environment TCP-loopback blackhole — Tailscale netd policy routing,
+TASK-059 evidence §6.2 — not ALW)**; `ALW_EXEC_TRACE` shows `branch=loader`/`direct` for
+the Bun class — **met (TASK-059)**; glibc-resolver bypass either trapped or documented as
+AsyncDns-permanent (AsyncDns workaround in place, §8); re-test chroot-ng only after an
+upstream `ul_exec` fix (separate track).
 
 ### Phase 3 — FEX x86_64 on LD_FAST
 
@@ -390,6 +403,9 @@ profiles, the Bun/native-fallback kill switch, and x86_64 until Phase 3 ships. R
 - `docs/tasks/TASK-058/evidence/task-058-phase2-seccomp-trap-2026-12-09.md` — Phase 2
   implementation: host mechanism test, device PC-semantics discovery (saved PC = SVC+4),
   Probe A/B A/B results, parity findings.
+- `docs/tasks/TASK-059/evidence/task-059-phase2b-router-autoenable-2026-12-09.md` — Phase 2b:
+  router auto-enable + forced-fallback retirement, `opencode serve` LISTEN proof, device
+  TCP-loopback blackhole finding (Tailscale netd policy routing).
 - `docs/tasks/TASK-041/` — LD_FAST origin (benchmarks, PTY, exec router).
 - `docs/tasks/TASK-043/` — memfd/`F_GET_SEALS` Firefox root cause.
 - `docs/tasks/TASK-048/` — termux-va bridge + global LD_PRELOAD shim.
