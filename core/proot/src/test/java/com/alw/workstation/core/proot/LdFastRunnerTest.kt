@@ -175,4 +175,27 @@ class LdFastRunnerTest {
         assertTrue(preload.contains("libvfs_preload.so"))
         assertFalse(preload.contains("libtva_drm_shim_wayland.so"))
     }
+
+    @Test
+    fun firefoxVaApiSystemFixMaterializedAtSessionEnsure() {
+        // TASK-054 round 7: every LD_FAST session start must (re-)materialize
+        // the system-wide Firefox VA-API artifacts into the rootfs (idempotent
+        // session-ensure pass beside the rice shims).
+        val filesDir = tempFolder.newFolder("files-vaapi")
+        val nativeLibDir = tempFolder.newFolder("nativeLibs-vaapi")
+        val dirs = RuntimeDirectories(filesDir = filesDir, nativeLibDir = nativeLibDir.absolutePath)
+        val profile = StackProfile.defaultArchXiaomiPad8().copy(
+            executionBackend = StackProfile.ExecutionBackend.LD_FAST
+        )
+        val rootfsDir = dirs.getRootfsDir(profile.distro.rootfsId).apply { mkdirs() }
+        val sessionRuntimeDir = File(dirs.fakefsBaseDir, "tmp/rt")
+
+        val runner = LdFastRunner(dirs = dirs, kgslNodeChecker = { true })
+        runner.buildLaunchCommand(profile, sessionRuntimeDir)
+
+        assertTrue(File(rootfsDir, "usr/local/bin/alw-wrap-firefox-gfxtest").isFile)
+        assertTrue(File(rootfsDir, "etc/pacman.d/hooks/95-alw-firefox-gfxtest.hook").isFile)
+        assertTrue(File(rootfsDir, "usr/lib/firefox/defaults/pref/alw-autoconfig.js").isFile)
+        assertTrue(File(rootfsDir, "usr/lib/firefox/alw-vaapi.cfg").isFile)
+    }
 }

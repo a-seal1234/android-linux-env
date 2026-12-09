@@ -124,6 +124,10 @@ class ProotRunner(
         val guestEnvDir = File(rootfsDir, "etc/alw/env.d")
         com.alw.workstation.core.proot.shim.RiceShimGenerator.installShims(guestLocalBin)
         com.alw.workstation.core.proot.shim.RiceShimGenerator.installEnvShims(guestEnvDir)
+        // TASK-054 round 7: system-wide Firefox VA-API fix (gfxtest wrapper
+        // installer + pacman PostTransaction hook + AutoConfig vendor prefs);
+        // idempotent session-ensure pass, wraps gfxtest when Firefox is installed.
+        com.alw.workstation.core.proot.shim.RiceShimGenerator.installFirefoxVaApiSystemFixes(rootfsDir)
 
         // Deploy the Quickshell FPS pill (TASK-026). ConfigSynthesizer autostarts
         // `qs -c alw-fps`, so the shell must exist in both guest homes after a fresh

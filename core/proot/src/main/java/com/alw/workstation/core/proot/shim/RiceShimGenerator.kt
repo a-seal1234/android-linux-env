@@ -1083,6 +1083,153 @@ fi
 exec "${'$'}BIN" "${'$'}@"
 """
 
+    /**
+     * TASK-054 round 7: the wrapper script installed over Firefox's bundled
+     * `gfxtest` (the pristine ELF is kept as `gfxtest.real`).
+     *
+     * Why: on the KGSL-only Adreno environment the bundled `gfxtest glx`
+     * probe reports `MESA_ACCELERATED=FALSE` and omits `DRM_RENDERDEVICE`,
+     * which makes gfxInfo blocklist hardware video decoding — about:support
+     * "Hardware Decoding" stays red even though the termux-va bridge is
+     * healthy. The patch below was verified on the Xiaomi Pad 8 (2026-12-09):
+     * about:support reports Hardware Decoding Supported for H264/VP9/AV1/HEVC
+     * and Hardware Encoding Supported for H264/VP9/HEVC.
+     *
+     * Logic: non-glx invocations exec the pristine binary untouched; the glx
+     * probe runs the binary without the `-f <fd>` output descriptor (stdout
+     * capture), rewrites `MESA_ACCELERATED`/`FALSE` -> `.../TRUE`, appends
+     * `DRM_RENDERDEVICE`/`/dev/kgsl-3d0` when the probe omits it, writes the
+     * patched report back on the original descriptor (stdout when no `-f`)
+     * and preserves the pristine exit code.
+     */
+    const val ALW_GFXTEST_WRAPPER = """#!/usr/bin/bash
+# ALW Firefox gfxtest wrapper (TASK-054 round 7; verified on Xiaomi Pad 8
+# 2026-12-09: about:support HW decode H264/VP9/AV1/HEVC + HW encode
+# H264/VP9/HEVC green). The pristine ELF is kept at gfxtest.real.
+# Non-glx probes pass straight through; the glx probe's report is patched
+# (MESA_ACCELERATED FALSE->TRUE + DRM_RENDERDEVICE /dev/kgsl-3d0 append)
+# before it is handed back on the original -f descriptor (or stdout).
+if [ "${'$'}1" != "glx" ]; then
+    exec /usr/lib/firefox/gfxtest.real "${'$'}@"
+fi
+out_fd=""
+args=()
+while [ ${'$'}# -gt 0 ]; do
+    if [ "${'$'}1" = "-f" ] && [ ${'$'}# -ge 2 ]; then
+        out_fd="${'$'}2"
+        shift 2
+    else
+        args+=("${'$'}1")
+        shift
+    fi
+done
+raw=${'$'}(/usr/lib/firefox/gfxtest.real "${'$'}{args[@]}")
+rc=${'$'}?
+patched=${'$'}(printf "%s\n" "${'$'}raw" | sed "/^MESA_ACCELERATED${'$'}/{n;s/^FALSE${'$'}/TRUE/;}")
+if ! printf "%s\n" "${'$'}patched" | grep -q "^DRM_RENDERDEVICE${'$'}"; then
+    patched=${'$'}(printf "%s\nDRM_RENDERDEVICE\n/dev/kgsl-3d0" "${'$'}patched")
+fi
+if [ -n "${'$'}out_fd" ]; then
+    eval "printf \"%s\n\" \"\${'$'}patched\" >&${'$'}out_fd"
+else
+    printf "%s\n" "${'$'}patched"
+fi
+exit ${'$'}rc
+"""
+
+    /**
+     * TASK-054 round 7: idempotent installer for [ALW_GFXTEST_WRAPPER].
+     *
+     * - Firefox absent          -> no-op (exit 0)
+     * - gfxtest already wrapped -> no-op (the wrapper is a shell script, its
+     *   first bytes are not the ELF magic)
+     * - gfxtest is the pristine ELF (pacman just installed/upgraded firefox)
+     *   -> move it to gfxtest.real and install the wrapper in its place
+     *
+     * Wired as the pacman PostTransaction hook
+     * /etc/pacman.d/hooks/95-alw-firefox-gfxtest.hook (see
+     * [ALW_FIREFOX_GFXTEST_HOOK]) so every Firefox install/upgrade
+     * re-applies the patch, and re-run by the provisioning script + every
+     * session start ([installFirefoxVaApiSystemFixes]).
+     */
+    val ALW_WRAP_FIREFOX_GFXTEST = """#!/usr/bin/bash
+# ALW Firefox gfxtest wrapper installer (TASK-054 round 7).
+# Idempotent: only wraps the pristine ELF gfxtest binary; re-running after
+# a Firefox upgrade (pacman restores the ELF) re-applies the wrapper.
+set -u
+
+GFXTEST="/usr/lib/firefox/gfxtest"
+REAL="/usr/lib/firefox/gfxtest.real"
+
+# Firefox absent -> nothing to wrap.
+[ -f "${'$'}GFXTEST" ] || exit 0
+
+# Only wrap the pristine ELF binary — never an already-installed wrapper
+# (a wrapper is a shell script, its first bytes are not the ELF magic).
+magic="${'$'}(head -c 4 "${'$'}GFXTEST" 2>/dev/null | od -An -tx1 | tr -d ' \n')"
+if [ "${'$'}magic" != "7f454c46" ]; then
+    exit 0
+fi
+
+mv "${'$'}GFXTEST" "${'$'}REAL"
+
+cat > "${'$'}GFXTEST" <<'ALW_GFXTEST_WRAPPER_EOF'
+${ALW_GFXTEST_WRAPPER.trimEnd()}
+ALW_GFXTEST_WRAPPER_EOF
+
+chmod 0755 "${'$'}GFXTEST"
+exit 0
+"""
+
+    /**
+     * TASK-054 round 7: ALPM hook that re-applies the gfxtest wrapper on
+     * every Firefox install/upgrade (PostTransaction). The hook file lives
+     * outside the firefox package payload, so it survives package updates.
+     */
+    const val ALW_FIREFOX_GFXTEST_HOOK = """[Trigger]
+Type = Package
+Operation = Install
+Operation = Upgrade
+Target = firefox
+
+[Action]
+Description = Re-applying the ALW Firefox gfxtest VA-API wrapper (TASK-054)
+When = PostTransaction
+Exec = /usr/local/bin/alw-wrap-firefox-gfxtest
+"""
+
+    /**
+     * TASK-054 round 7: Firefox AutoConfig vendor pointer. Firefox loads
+     * every JS file under `<app>/defaults/pref/` at startup; this vendor
+     * pointer activates `alw-vaapi.cfg` (plain text, obscure_value=0). Both
+     * files are ALW-owned (not part of the pacman firefox payload), so they
+     * survive upgrades.
+     */
+    const val ALW_FIREFOX_AUTOCONFIG_JS = """// ALW system-wide Firefox VA-API / WebRender autoconfig (TASK-054).
+// Firefox loads every <app>/defaults/pref/*.js at startup; this vendor
+// pointer activates alw-vaapi.cfg sitting next to the application binary
+// (obscure_value=0 -> plain-text config whose first line must be a
+// comment). Both files are ALW-owned — they are not part of the pacman
+// firefox payload, so they survive Firefox upgrades untouched.
+pref("general.config.filename", "alw-vaapi.cfg");
+pref("general.config.obscure_value", 0);
+"""
+
+    /**
+     * TASK-054 round 7: system-wide VA-API / WebRender defaults applied via
+     * the AutoConfig vendor mechanism (defaultPref — user prefs keep
+     * precedence, non-destructive to per-profile user.js). First line must
+     * be a comment because obscure_value=0.
+     */
+    const val ALW_FIREFOX_VAAPI_CFG = """// ALW system-wide VA-API defaults
+defaultPref("media.hardware-video-decoding.force-enabled", true);
+defaultPref("media.ffmpeg.vaapi.enabled", true);
+defaultPref("widget.dmabuf.force-enabled", true);
+defaultPref("gfx.webrender.all", true);
+defaultPref("layers.acceleration.force-enabled", true);
+defaultPref("security.sandbox.gpu.level", 0);
+"""
+
     const val SUDO_SHIM = """#!/bin/bash
 # PRoot Rice Compatibility Shim for sudo
 # In unrooted PRoot (-0), executes arguments directly without PAM authentication.
@@ -1208,6 +1355,75 @@ exec "${'$'}@"
         nosandboxSrc.writeText(LIBNOSANDBOX_C)
         try {
             nosandboxSrc.setReadable(true, false)
+        } catch (_: Throwable) {}
+    }
+
+    /**
+     * TASK-054 round 7: materialize the system-wide, upgrade-safe Firefox
+     * VA-API fix into the guest rootfs (idempotent; invoked by both runners
+     * on every session start and by the provisioning script):
+     *
+     *  - `usr/local/bin/alw-wrap-firefox-gfxtest`        wrapper installer
+     *  - `etc/pacman.d/hooks/95-alw-firefox-gfxtest.hook` PostTransaction hook
+     *  - `usr/lib/firefox/defaults/pref/alw-autoconfig.js` + `usr/lib/firefox/alw-vaapi.cfg`
+     *
+     * Afterwards the gfxtest wrap is applied immediately when Firefox is
+     * already installed (host-side mirror of the helper script — see
+     * [applyGfxtestWrapIfPristineElf]), so an existing Firefox does not have
+     * to wait for its next pacman transaction to pick up the patch.
+     */
+    fun installFirefoxVaApiSystemFixes(rootfsDir: File) {
+        val helper = File(rootfsDir, "usr/local/bin/alw-wrap-firefox-gfxtest")
+        helper.parentFile?.mkdirs()
+        helper.writeText(ALW_WRAP_FIREFOX_GFXTEST)
+        try {
+            helper.setReadable(true, false)
+            helper.setExecutable(true, false)
+        } catch (_: Throwable) {}
+
+        val hook = File(rootfsDir, "etc/pacman.d/hooks/95-alw-firefox-gfxtest.hook")
+        hook.parentFile?.mkdirs()
+        hook.writeText(ALW_FIREFOX_GFXTEST_HOOK)
+        try {
+            hook.setReadable(true, false)
+        } catch (_: Throwable) {}
+
+        val autoconfig = File(rootfsDir, "usr/lib/firefox/defaults/pref/alw-autoconfig.js")
+        autoconfig.parentFile?.mkdirs()
+        autoconfig.writeText(ALW_FIREFOX_AUTOCONFIG_JS)
+        try {
+            autoconfig.setReadable(true, false)
+        } catch (_: Throwable) {}
+
+        val vaapiCfg = File(rootfsDir, "usr/lib/firefox/alw-vaapi.cfg")
+        vaapiCfg.parentFile?.mkdirs()
+        vaapiCfg.writeText(ALW_FIREFOX_VAAPI_CFG)
+        try {
+            vaapiCfg.setReadable(true, false)
+        } catch (_: Throwable) {}
+
+        applyGfxtestWrapIfPristineElf(rootfsDir)
+    }
+
+    /**
+     * Host-side mirror of /usr/local/bin/alw-wrap-firefox-gfxtest: wraps
+     * `usr/lib/firefox/gfxtest` only while it is still the pristine ELF (a
+     * fresh pacman install/upgrade restores the ELF; our wrapper is a shell
+     * script and is never touched). Idempotent.
+     */
+    private fun applyGfxtestWrapIfPristineElf(rootfsDir: File) {
+        val gfxtest = File(rootfsDir, "usr/lib/firefox/gfxtest")
+        if (!gfxtest.isFile) return
+        val elfMagic = listOf(0x7F, 'E'.code, 'L'.code, 'F'.code).map { it.toByte() }
+        val header = gfxtest.readBytes().take(4)
+        if (header != elfMagic) return
+        val real = File(rootfsDir, "usr/lib/firefox/gfxtest.real")
+        if (!gfxtest.renameTo(real)) return
+        val wrapper = File(rootfsDir, "usr/lib/firefox/gfxtest")
+        wrapper.writeText(ALW_GFXTEST_WRAPPER)
+        try {
+            wrapper.setReadable(true, false)
+            wrapper.setExecutable(true, false)
         } catch (_: Throwable) {}
     }
 }

@@ -140,6 +140,65 @@ class ArchProvisioningScriptBuilderTest {
     }
 
     @Test
+    fun testFirefoxVaApiSystemFixWired() {
+        // TASK-054 round 7: the provisioning script must materialize the
+        // system-wide Firefox VA-API fix (gfxtest wrapper installer + pacman
+        // PostTransaction hook + AutoConfig vendor prefs) BEFORE the first
+        // pacman transaction, and run the installer once at the end for a
+        // pre-installed Firefox.
+        val config = ProvisioningConfig(
+            defaultUser = "developer",
+            shell = "/bin/bash"
+        )
+        val script = ArchProvisioningScriptBuilder.buildScript(config)
+
+        // Materialization targets.
+        assertTrue(script.contains("/usr/local/bin/alw-wrap-firefox-gfxtest"))
+        assertTrue(script.contains("/etc/pacman.d/hooks/95-alw-firefox-gfxtest.hook"))
+        assertTrue(script.contains("/usr/lib/firefox/defaults/pref/alw-autoconfig.js"))
+        assertTrue(script.contains("/usr/lib/firefox/alw-vaapi.cfg"))
+
+        // Hook fires on every Firefox install/upgrade.
+        assertTrue(script.contains("Type = Package"))
+        assertTrue(script.contains("Target = firefox"))
+        assertTrue(script.contains("Operation = Install"))
+        assertTrue(script.contains("Operation = Upgrade"))
+        assertTrue(script.contains("When = PostTransaction"))
+        assertTrue(script.contains("Exec = /usr/local/bin/alw-wrap-firefox-gfxtest"))
+
+        // AutoConfig payload: vendor pointer + the 6 system-wide defaults.
+        assertTrue(script.contains("pref(\"general.config.filename\", \"alw-vaapi.cfg\")"))
+        assertTrue(script.contains("pref(\"general.config.obscure_value\", 0)"))
+        assertTrue(script.contains("// ALW system-wide VA-API defaults"))
+        assertTrue(script.contains("defaultPref(\"media.hardware-video-decoding.force-enabled\", true)"))
+        assertTrue(script.contains("defaultPref(\"media.ffmpeg.vaapi.enabled\", true)"))
+        assertTrue(script.contains("defaultPref(\"widget.dmabuf.force-enabled\", true)"))
+        assertTrue(script.contains("defaultPref(\"gfx.webrender.all\", true)"))
+        assertTrue(script.contains("defaultPref(\"layers.acceleration.force-enabled\", true)"))
+        assertTrue(script.contains("defaultPref(\"security.sandbox.gpu.level\", 0)"))
+
+        // Wrapper installer payload (device-verified patch logic).
+        assertTrue(script.contains("MESA_ACCELERATED"))
+        assertTrue(script.contains("DRM_RENDERDEVICE"))
+        assertTrue(script.contains("/dev/kgsl-3d0"))
+
+        // Written before the first pacman transaction (system sync).
+        val helperIdx = script.indexOf("/usr/local/bin/alw-wrap-firefox-gfxtest")
+        val syncIdx = script.indexOf("pacman -Syyu --noconfirm")
+        assertTrue(helperIdx in 0 until syncIdx)
+
+        // One-shot immediate pass near the end (guarded, before completion).
+        assertTrue(
+            script.contains(
+                "/usr/local/bin/alw-wrap-firefox-gfxtest || echo 'ALW gfxtest wrap warning, continuing'"
+            )
+        )
+        val wrapIdx = script.indexOf("one-shot Firefox gfxtest wrap pass")
+        val completeIdx = script.indexOf("Provisioning complete!")
+        assertTrue(wrapIdx in 0 until completeIdx)
+    }
+
+    @Test
     fun testAdditionalPackagesIncluded() {
         val config = ProvisioningConfig(
             additionalPackages = listOf("tmux", "htop", "rust")

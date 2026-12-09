@@ -299,4 +299,21 @@ class ProotRunnerTest {
         assertTrue(cmd.arguments.contains("/bin/bash"))
         assertTrue(cmd.arguments.contains("/tmp/provision.sh"))
     }
+
+    @Test
+    fun testFirefoxVaApiSystemFixMaterializedAtSessionEnsure() {
+        // TASK-054 round 7: every PROOT session start must (re-)materialize
+        // the system-wide Firefox VA-API artifacts into the rootfs (same
+        // idempotent session-ensure pass as the LD_FAST runner).
+        val profile = StackProfile.defaultArchXiaomiPad8()
+        val sessionRuntimeDir = File(tempDir, "runtime/session-vaapi")
+
+        runner.buildLaunchCommand(profile, sessionRuntimeDir)
+
+        val rootfs = File(tempDir, "rootfs/archlinux-default")
+        assertTrue(File(rootfs, "usr/local/bin/alw-wrap-firefox-gfxtest").isFile)
+        assertTrue(File(rootfs, "etc/pacman.d/hooks/95-alw-firefox-gfxtest.hook").isFile)
+        assertTrue(File(rootfs, "usr/lib/firefox/defaults/pref/alw-autoconfig.js").isFile)
+        assertTrue(File(rootfs, "usr/lib/firefox/alw-vaapi.cfg").isFile)
+    }
 }

@@ -75,6 +75,10 @@ class LdFastRunner(
         // Materialize shims and FPS pill
         RiceShimGenerator.installShims(File(rootfsDir, "usr/local/bin"))
         RiceShimGenerator.installEnvShims(File(rootfsDir, "etc/alw/env.d"))
+        // TASK-054 round 7: system-wide Firefox VA-API fix — gfxtest wrapper
+        // installer + pacman PostTransaction hook + AutoConfig vendor prefs;
+        // idempotent, wraps gfxtest immediately when Firefox is installed.
+        RiceShimGenerator.installFirefoxVaApiSystemFixes(rootfsDir)
         AlwFpsShellGenerator.deploy(
             rootfsDir,
             listOf("home/${profile.distro.defaultUser}", "root")

@@ -371,4 +371,147 @@ class RiceShimGeneratorTest {
         assertFalse(RiceShimGenerator.RENDERER_ENV_SHIM.contains("libtva_drm_shim_wayland.so"))
         assertFalse(RiceShimGenerator.NOSANDBOX_ENV_SHIM.contains("libtva_drm_shim_wayland.so"))
     }
+
+    /**
+     * TASK-054 round 7: the gfxtest wrapper must reproduce the device-verified
+     * patch logic (Xiaomi Pad 8, 2026-12-09 — about:support HW decode/encode
+     * green): non-glx probes pass straight through; the glx probe's report is
+     * patched (MESA_ACCELERATED FALSE->TRUE + DRM_RENDERDEVICE append), handed
+     * back on the original -f descriptor, and the pristine exit code preserved.
+     */
+    @Test
+    fun testAlwGfxtestWrapperScriptContent() {
+        val wrapper = RiceShimGenerator.ALW_GFXTEST_WRAPPER
+        // Non-glx invocations exec the pristine binary untouched.
+        assertTrue(wrapper.contains("exec /usr/lib/firefox/gfxtest.real \"\$@\""))
+        // glx probe: the -f <fd> output descriptor is stripped and remembered
+        // (the $# -ge 2 guard keeps a trailing bare -f from looping the shift).
+        assertTrue(wrapper.contains("out_fd=\"\$2\""))
+        assertTrue(wrapper.contains("[ \$# -ge 2 ]"))
+        // MESA_ACCELERATED FALSE -> TRUE patch on the adjacent value line.
+        assertTrue(wrapper.contains("/^MESA_ACCELERATED\$/"))
+        assertTrue(wrapper.contains("s/^FALSE\$/TRUE/"))
+        // DRM_RENDERDEVICE /dev/kgsl-3d0 appended when the probe omits it.
+        assertTrue(wrapper.contains("^DRM_RENDERDEVICE\$"))
+        assertTrue(wrapper.contains("/dev/kgsl-3d0"))
+        // Patched report goes back on the original fd (stdout without -f)...
+        assertTrue(wrapper.contains(">&\$out_fd"))
+        assertTrue(wrapper.contains("printf \"%s\\n\" \"\$patched\""))
+        // ...and the pristine exit code is preserved.
+        assertTrue(wrapper.contains("exit \$rc"))
+    }
+
+    @Test
+    fun testAlwWrapFirefoxGfxtestHelperContent() {
+        val helper = RiceShimGenerator.ALW_WRAP_FIREFOX_GFXTEST
+        // No-op while Firefox is absent or already wrapped (non-ELF payload).
+        assertTrue(helper.contains("[ -f \"\$GFXTEST\" ] || exit 0"))
+        assertTrue(helper.contains("od -An -tx1"))
+        assertTrue(helper.contains("7f454c46"))
+        // Pristine ELF is moved aside and the wrapper installed in its place.
+        assertTrue(helper.contains("mv \"\$GFXTEST\" \"\$REAL\""))
+        assertTrue(helper.contains("/usr/lib/firefox/gfxtest.real"))
+        assertTrue(helper.contains("chmod 0755 \"\$GFXTEST\""))
+        // The device-verified wrapper payload is embedded verbatim.
+        assertTrue(helper.contains("ALW_GFXTEST_WRAPPER_EOF"))
+        assertTrue(helper.contains("MESA_ACCELERATED"))
+        assertTrue(helper.contains("DRM_RENDERDEVICE"))
+    }
+
+    @Test
+    fun testFirefoxGfxtestPacmanHookContent() {
+        val hook = RiceShimGenerator.ALW_FIREFOX_GFXTEST_HOOK
+        assertTrue(hook.contains("[Trigger]"))
+        assertTrue(hook.contains("Type = Package"))
+        assertTrue(hook.contains("Target = firefox"))
+        assertTrue(hook.contains("Operation = Install"))
+        assertTrue(hook.contains("Operation = Upgrade"))
+        assertTrue(hook.contains("[Action]"))
+        assertTrue(hook.contains("When = PostTransaction"))
+        assertTrue(hook.contains("Exec = /usr/local/bin/alw-wrap-firefox-gfxtest"))
+    }
+
+    @Test
+    fun testFirefoxAutoConfigAndVaApiCfgContent() {
+        val js = RiceShimGenerator.ALW_FIREFOX_AUTOCONFIG_JS
+        assertTrue(js.contains("pref(\"general.config.filename\", \"alw-vaapi.cfg\")"))
+        assertTrue(js.contains("pref(\"general.config.obscure_value\", 0)"))
+
+        val cfg = RiceShimGenerator.ALW_FIREFOX_VAAPI_CFG
+        // obscure_value=0 requires the first line to be a comment.
+        assertTrue(cfg.startsWith("// ALW system-wide VA-API defaults"))
+        assertTrue(cfg.contains("defaultPref(\"media.hardware-video-decoding.force-enabled\", true)"))
+        assertTrue(cfg.contains("defaultPref(\"media.ffmpeg.vaapi.enabled\", true)"))
+        assertTrue(cfg.contains("defaultPref(\"widget.dmabuf.force-enabled\", true)"))
+        assertTrue(cfg.contains("defaultPref(\"gfx.webrender.all\", true)"))
+        assertTrue(cfg.contains("defaultPref(\"layers.acceleration.force-enabled\", true)"))
+        assertTrue(cfg.contains("defaultPref(\"security.sandbox.gpu.level\", 0)"))
+    }
+
+    @Test
+    fun testInstallFirefoxVaApiSystemFixesMaterializesAllArtifacts() {
+        val rootfs = tempFolder.newFolder("rootfs_vaapi")
+        RiceShimGenerator.installFirefoxVaApiSystemFixes(rootfs)
+
+        val helper = File(rootfs, "usr/local/bin/alw-wrap-firefox-gfxtest")
+        assertTrue("helper must exist", helper.isFile)
+        assertTrue("helper must be executable", helper.canExecute())
+        assertTrue(
+            "pacman hook must exist",
+            File(rootfs, "etc/pacman.d/hooks/95-alw-firefox-gfxtest.hook").isFile
+        )
+        assertTrue(
+            "autoconfig vendor pointer must exist",
+            File(rootfs, "usr/lib/firefox/defaults/pref/alw-autoconfig.js").isFile
+        )
+        val cfg = File(rootfs, "usr/lib/firefox/alw-vaapi.cfg")
+        assertTrue("vaapi cfg must exist", cfg.isFile)
+        assertTrue(cfg.readText().startsWith("// ALW system-wide VA-API defaults"))
+    }
+
+    @Test
+    fun testSessionEnsureWrapsPristineGfxtestElfImmediatelyAndIdempotently() {
+        // Firefox already installed: the session-ensure pass must wrap the
+        // pristine ELF right away (no waiting for the next pacman
+        // transaction), and re-running must leave the wrapper untouched.
+        val rootfs = tempFolder.newFolder("rootfs_wrap")
+        val elf = byteArrayOf(0x7F, 'E'.code.toByte(), 'L'.code.toByte(), 'F'.code.toByte(), 2, 1)
+        File(rootfs, "usr/lib/firefox/gfxtest").apply {
+            parentFile?.mkdirs()
+            writeBytes(elf)
+        }
+
+        RiceShimGenerator.installFirefoxVaApiSystemFixes(rootfs)
+
+        val real = File(rootfs, "usr/lib/firefox/gfxtest.real")
+        assertTrue("pristine ELF must be moved to gfxtest.real", real.isFile)
+        assertTrue(real.readBytes().contentEquals(elf))
+        val gfxtest = File(rootfs, "usr/lib/firefox/gfxtest")
+        assertTrue(
+            "gfxtest must now be the wrapper script",
+            gfxtest.readText().startsWith("#!/usr/bin/bash")
+        )
+        assertTrue(gfxtest.readText().contains("MESA_ACCELERATED"))
+        assertTrue("wrapper must be executable", gfxtest.canExecute())
+
+        // Second pass: gfxtest is the wrapper (not ELF) -> never re-wrapped.
+        RiceShimGenerator.installFirefoxVaApiSystemFixes(rootfs)
+        assertTrue(gfxtest.readText().startsWith("#!/usr/bin/bash"))
+        assertTrue(real.readBytes().contentEquals(elf))
+    }
+
+    @Test
+    fun testSessionEnsureNeverTouchesForeignGfxtestScript() {
+        // A non-ELF gfxtest (e.g. a foreign shell script) must never be moved.
+        val rootfs = tempFolder.newFolder("rootfs_foreign")
+        val gfxtest = File(rootfs, "usr/lib/firefox/gfxtest").apply {
+            parentFile?.mkdirs()
+            writeText("#!/bin/sh\necho foreign\n")
+        }
+
+        RiceShimGenerator.installFirefoxVaApiSystemFixes(rootfs)
+
+        assertTrue(gfxtest.readText().contains("foreign"))
+        assertFalse(File(rootfs, "usr/lib/firefox/gfxtest.real").exists())
+    }
 }

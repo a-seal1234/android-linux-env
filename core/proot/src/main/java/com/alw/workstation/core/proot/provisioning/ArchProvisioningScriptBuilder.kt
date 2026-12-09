@@ -1,5 +1,7 @@
 package com.alw.workstation.core.proot.provisioning
 
+import com.alw.workstation.core.proot.shim.RiceShimGenerator
+
 /**
  * Configuration parameters for the automated Arch Linux ARM rootfs provisioning sequence.
  */
@@ -157,6 +159,28 @@ object ArchProvisioningScriptBuilder {
                 appendLine("ALW_FIX_DT_NEEDED_HOOK_EOF")
                 appendLine()
             }
+            // TASK-054 round 7: system-wide, upgrade-safe Firefox VA-API fix —
+            // idempotent gfxtest wrapper installer + pacman PostTransaction
+            // hook + AutoConfig vendor prefs. Materialized BEFORE the first
+            // pacman transaction so the hook re-applies the wrapper on every
+            // Firefox install/upgrade; the helper no-ops while Firefox is
+            // absent (one-shot immediate pass at the end of the script).
+            appendLine("# TASK-054: Firefox gfxtest VA-API wrapper + pacman hook + AutoConfig prefs")
+            appendLine("mkdir -p /usr/local/bin /etc/pacman.d/hooks /usr/lib/firefox/defaults/pref")
+            appendLine("cat <<'ALW_WRAP_GFXTEST_HELPER_EOF' > /usr/local/bin/alw-wrap-firefox-gfxtest")
+            RiceShimGenerator.ALW_WRAP_FIREFOX_GFXTEST.trimEnd().lines().forEach { appendLine(it) }
+            appendLine("ALW_WRAP_GFXTEST_HELPER_EOF")
+            appendLine("chmod 0755 /usr/local/bin/alw-wrap-firefox-gfxtest")
+            appendLine("cat <<'ALW_FIREFOX_GFXTEST_HOOK_EOF' > /etc/pacman.d/hooks/95-alw-firefox-gfxtest.hook")
+            RiceShimGenerator.ALW_FIREFOX_GFXTEST_HOOK.trimEnd().lines().forEach { appendLine(it) }
+            appendLine("ALW_FIREFOX_GFXTEST_HOOK_EOF")
+            appendLine("cat <<'ALW_FIREFOX_AUTOCONFIG_EOF' > /usr/lib/firefox/defaults/pref/alw-autoconfig.js")
+            RiceShimGenerator.ALW_FIREFOX_AUTOCONFIG_JS.trimEnd().lines().forEach { appendLine(it) }
+            appendLine("ALW_FIREFOX_AUTOCONFIG_EOF")
+            appendLine("cat <<'ALW_FIREFOX_VAAPI_CFG_EOF' > /usr/lib/firefox/alw-vaapi.cfg")
+            RiceShimGenerator.ALW_FIREFOX_VAAPI_CFG.trimEnd().lines().forEach { appendLine(it) }
+            appendLine("ALW_FIREFOX_VAAPI_CFG_EOF")
+            appendLine()
             if (config.ignoreKernelPackages) {
                 appendLine("# Prevent kernel and initramfs hooks from executing inside PRoot")
                 appendLine("if [ -f /etc/pacman.conf ]; then")
@@ -814,6 +838,15 @@ object ArchProvisioningScriptBuilder {
             appendLine("# TASK-050 AC-03: one-shot absolute DT_NEEDED normalization pass")
             appendLine("if [ -f /etc/alw/fix-dt-needed.py ] && command -v python3 >/dev/null 2>&1; then")
             appendLine("    python3 /etc/alw/fix-dt-needed.py || echo 'DT_NEEDED normalization warning, continuing'")
+            appendLine("fi")
+            appendLine()
+
+            // TASK-054 round 7: one-shot gfxtest wrap pass — applies the wrapper
+            // immediately when Firefox is already installed (no-op otherwise;
+            // the pacman hook keeps it applied across installs/upgrades).
+            appendLine("# TASK-054: one-shot Firefox gfxtest wrap pass (no-op when Firefox is absent)")
+            appendLine("if [ -x /usr/local/bin/alw-wrap-firefox-gfxtest ]; then")
+            appendLine("    /usr/local/bin/alw-wrap-firefox-gfxtest || echo 'ALW gfxtest wrap warning, continuing'")
             appendLine("fi")
             appendLine()
 
