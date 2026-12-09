@@ -87,6 +87,14 @@ fun GlassKeyboardOverlay(
     var reorderLocked by remember { mutableStateOf(false) }
     var collapse by remember { mutableStateOf(GlassCollapse.EXPANDED) }
     var page by remember { mutableStateOf(GlassKbPage.LETTERS) }
+    // TASK-062 v2: switchable keyboard layouts (feel-comparison A/B), persisted.
+    var kbLayout by remember {
+        mutableStateOf(
+            runCatching {
+                GlassKbLayout.valueOf(hudPrefs.getString("kb_layout", GlassKbLayout.SPLIT_THUMB.name)!!)
+            }.getOrDefault(GlassKbLayout.SPLIT_THUMB)
+        )
+    }
     var stickyTick by remember { mutableIntStateOf(0) }
     var draggingIndex by remember { mutableStateOf(-1) }
     var dragOffsetX by remember { mutableFloatStateOf(0f) }
@@ -117,6 +125,13 @@ fun GlassKeyboardOverlay(
                 TouchMode.DIRECT_TOUCH -> TouchMode.TRACKPAD
             }
         )
+    }
+
+    fun toggleKbLayout() {
+        kbLayout =
+            if (kbLayout == GlassKbLayout.SPLIT_THUMB) GlassKbLayout.CLASSIC
+            else GlassKbLayout.SPLIT_THUMB
+        runCatching { hudPrefs.edit().putString("kb_layout", kbLayout.name).apply() }
     }
 
     when (collapse) {
@@ -154,11 +169,20 @@ fun GlassKeyboardOverlay(
                         draggingIndex = -1
                         dragOffsetX = 0f
                     },
+                    headerAction = if (panel == GlassPanel.TRACKPAD) null else {
+                        {
+                            GlassToolbarChip(
+                                label = if (kbLayout == GlassKbLayout.SPLIT_THUMB) "⌨ split" else "⌨ classic",
+                                onClick = { toggleKbLayout() }
+                            )
+                        }
+                    },
                     modifier = Modifier.weight(weight).fillMaxHeight()
                 ) {
                     when (panel) {
                         GlassPanel.LEFT_KEYBOARD -> GlassKeyPanel(
                             side = GlassPanel.LEFT_KEYBOARD,
+                            layout = kbLayout,
                             opacity = opacity,
                             sticky = sticky,
                             stickyTick = stickyTick,
@@ -171,6 +195,7 @@ fun GlassKeyboardOverlay(
                         )
                         GlassPanel.RIGHT_KEYBOARD -> GlassKeyPanel(
                             side = GlassPanel.RIGHT_KEYBOARD,
+                            layout = kbLayout,
                             opacity = opacity,
                             sticky = sticky,
                             stickyTick = stickyTick,
@@ -269,6 +294,7 @@ private fun PanelShell(
     onDragStart: () -> Unit,
     onDragDelta: (Float) -> Unit,
     onDragEnd: () -> Unit,
+    headerAction: (@Composable () -> Unit)? = null,
     modifier: Modifier = Modifier,
     content: @Composable ColumnScope.() -> Unit
 ) {
@@ -312,6 +338,10 @@ private fun PanelShell(
                 fontWeight = FontWeight.SemiBold,
                 color = Color.White.copy(alpha = 0.45f)
             )
+            if (headerAction != null) {
+                Spacer(Modifier.weight(1f))
+                headerAction()
+            }
         }
         content()
     }

@@ -12,6 +12,7 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -28,12 +29,27 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.delay
 
 /** Right-panel page cycling: Letters → Symbols → F1–F12. */
 internal enum class GlassKbPage { LETTERS, SYMBOLS, FKEYS }
+
+/**
+ * TASK-062 v2: switchable split-keyboard layouts so both can be felt side by
+ * side (toggle chip on each KB panel header, persisted in `alw_hud_prefs`
+ * under `kb_layout`).
+ *
+ * - [CLASSIC] — the original layout: Esc/Tab top row, five 5-column rows,
+ *   modifier row (left) / arrow+space+enter bottom row (right).
+ * - [SPLIT_THUMB] — "real split" ergonomic layout: classic 5-column finger
+ *   rows (Esc/Tab merged into the left rows), arrow cluster row (right), and
+ *   a bottom **thumb arc**: left = Super/Ctrl/Alt/Shift stickies, right =
+ *   page cycle / Backspace / Space / Enter.
+ */
+enum class GlassKbLayout { CLASSIC, SPLIT_THUMB }
 
 /** One physical key description for the glass keyboard rows. */
 internal sealed interface GlassKeySpec {
@@ -47,16 +63,14 @@ internal sealed interface GlassKeySpec {
 }
 
 /**
- * TASK-062: one split-QWERTY half. The left panel carries `Esc`/`Tab` plus the
- * sticky-modifier row; the right panel carries `Backspace`/`Enter`/`Space`, the
- * arrow cluster and the Letters/Symbols/F1–F12 page toggle.
- *
- * All keys map through [GlassKeymap]/[StickyModifiers] — this composable only
- * routes taps to the supplied callbacks.
+ * TASK-062: one split-QWERTY half. All keys map through
+ * [GlassKeymap]/[StickyModifiers] — this composable only routes taps to the
+ * supplied callbacks. Row geometry depends on [layout] (see [GlassKbLayout]).
  */
 @Composable
 internal fun GlassKeyPanel(
     side: GlassPanel,
+    layout: GlassKbLayout,
     opacity: Float,
     sticky: StickyModifiers,
     stickyTick: Int,
@@ -73,51 +87,59 @@ internal fun GlassKeyPanel(
     }
 
     Column(modifier = modifier.fillMaxWidth()) {
-        if (side == GlassPanel.LEFT_KEYBOARD) {
+        if (layout == GlassKbLayout.CLASSIC) {
             KeyRow(
-                keys = listOf(
-                    GlassKeySpec.SpecialKey(GlassKeymap.KEY_ESC, "Esc", 1.6f),
-                    GlassKeySpec.SpecialKey(GlassKeymap.KEY_TAB, "Tab", 1.6f),
-                    GlassKeySpec.Filler(1.8f)
-                ),
+                keys = classicTopRow(side, page),
                 opacity = opacity,
                 latches = latches,
                 onCharKey = onCharKey,
                 onSpecialKey = onSpecialKey,
-                onStickyKey = onStickyKey
-            )
-        } else {
-            // Right panel top row: page cycle + Backspace + Up.
-            KeyRow(
-                keys = listOf(
-                    GlassKeySpec.SpecialKey(GLASS_PAGE_CYCLE_SCAN, pageLabel(page), 1.6f),
-                    GlassKeySpec.SpecialKey(GlassKeymap.KEY_BACKSPACE, "⌫", 1.6f),
-                    GlassKeySpec.SpecialKey(GlassKeymap.KEY_UP, "↑", 1f)
-                ),
-                opacity = opacity,
-                latches = latches,
-                onCharKey = onCharKey,
-                onSpecialKey = { scan -> if (scan == GLASS_PAGE_CYCLE_SCAN) onPageCycle() else onSpecialKey(scan) },
-                onStickyKey = onStickyKey
-            )
-        }
-        Spacer(Modifier.height(6.dp))
-
-        for (row in keyboardRows(side, page)) {
-            KeyRow(
-                keys = row,
-                opacity = opacity,
-                latches = latches,
-                onCharKey = onCharKey,
-                onSpecialKey = onSpecialKey,
-                onStickyKey = onStickyKey
+                onStickyKey = onStickyKey,
+                keyHeight = 44.dp
             )
             Spacer(Modifier.height(6.dp))
+            for (row in keyboardRowsClassic(side, page)) {
+                KeyRow(
+                    keys = row,
+                    opacity = opacity,
+                    latches = latches,
+                    onCharKey = onCharKey,
+                    onSpecialKey = onSpecialKey,
+                    onStickyKey = onStickyKey,
+                    keyHeight = 44.dp
+                )
+                Spacer(Modifier.height(6.dp))
+            }
+        } else {
+            for (row in keyboardRowsSplit(side, page)) {
+                KeyRow(
+                    keys = row,
+                    opacity = opacity,
+                    latches = latches,
+                    onCharKey = onCharKey,
+                    onSpecialKey = onSpecialKey,
+                    onStickyKey = onStickyKey,
+                    keyHeight = 42.dp
+                )
+                Spacer(Modifier.height(5.dp))
+            }
+            // Push the thumb arc to the panel bottom (natural thumb rest).
+            Spacer(Modifier.weight(1f))
+            KeyRow(
+                keys = thumbArcRow(side, page),
+                opacity = opacity,
+                latches = latches,
+                onCharKey = onCharKey,
+                onSpecialKey = onSpecialKey,
+                onStickyKey = onStickyKey,
+                keyHeight = 46.dp,
+                thumbStyle = true
+            )
         }
     }
 }
 
-/** Sentinel scancode for the right panel's page-cycle button (never dispatched). */
+/** Sentinel scancode for the page-cycle button (never dispatched). */
 const val GLASS_PAGE_CYCLE_SCAN = -1
 
 private fun pageLabel(page: GlassKbPage): String = when (page) {
@@ -126,7 +148,22 @@ private fun pageLabel(page: GlassKbPage): String = when (page) {
     GlassKbPage.FKEYS -> "F1-12"
 }
 
-private fun keyboardRows(side: GlassPanel, page: GlassKbPage): List<List<GlassKeySpec>> {
+// ---------------------------------------------------------------------------
+// CLASSIC layout (v1)
+// ---------------------------------------------------------------------------
+
+private fun classicTopRow(side: GlassPanel, page: GlassKbPage): List<GlassKeySpec> =
+    if (side == GlassPanel.LEFT_KEYBOARD) listOf(
+        GlassKeySpec.SpecialKey(GlassKeymap.KEY_ESC, "Esc", 1.6f),
+        GlassKeySpec.SpecialKey(GlassKeymap.KEY_TAB, "Tab", 1.6f),
+        GlassKeySpec.Filler(1.8f)
+    ) else listOf(
+        GlassKeySpec.SpecialKey(GLASS_PAGE_CYCLE_SCAN, pageLabel(page), 1.6f),
+        GlassKeySpec.SpecialKey(GlassKeymap.KEY_BACKSPACE, "⌫", 1.6f),
+        GlassKeySpec.SpecialKey(GlassKeymap.KEY_UP, "↑", 1f)
+    )
+
+private fun keyboardRowsClassic(side: GlassPanel, page: GlassKbPage): List<List<GlassKeySpec>> {
     val bottomRow = listOf(
         GlassKeySpec.SpecialKey(GlassKeymap.KEY_LEFT, "←"),
         GlassKeySpec.SpecialKey(GlassKeymap.KEY_DOWN, "↓"),
@@ -210,6 +247,119 @@ private fun keyboardRows(side: GlassPanel, page: GlassKbPage): List<List<GlassKe
     }
 }
 
+// ---------------------------------------------------------------------------
+// SPLIT_THUMB layout (v2 — "real split" + thumb arc)
+// ---------------------------------------------------------------------------
+
+/**
+ * Thumb arc per half: side fillers center the cluster, keys get the taller
+ * pill styling of [KeyRow]'s thumb mode.
+ */
+private fun thumbArcRow(side: GlassPanel, page: GlassKbPage): List<GlassKeySpec> = when (side) {
+    GlassPanel.LEFT_KEYBOARD -> listOf(
+        GlassKeySpec.Filler(0.35f),
+        GlassKeySpec.StickyKey(StickyModifiers.MOD_SUPER, "Super", 1.1f),
+        GlassKeySpec.StickyKey(StickyModifiers.MOD_CTRL, "Ctrl", 1.1f),
+        GlassKeySpec.StickyKey(StickyModifiers.MOD_ALT, "Alt", 1.1f),
+        GlassKeySpec.StickyKey(StickyModifiers.MOD_SHIFT, "Shift", 1.1f),
+        GlassKeySpec.Filler(0.35f)
+    )
+    GlassPanel.RIGHT_KEYBOARD -> listOf(
+        GlassKeySpec.Filler(0.35f),
+        GlassKeySpec.SpecialKey(GLASS_PAGE_CYCLE_SCAN, pageLabel(page), 1.05f),
+        GlassKeySpec.SpecialKey(GlassKeymap.KEY_BACKSPACE, "⌫", 1.05f),
+        GlassKeySpec.SpecialKey(GlassKeymap.KEY_SPACE, "Space", 1.6f),
+        GlassKeySpec.SpecialKey(GlassKeymap.KEY_ENTER, "⏎", 1.05f),
+        GlassKeySpec.Filler(0.35f)
+    )
+    GlassPanel.TRACKPAD -> emptyList() // thumb arc only exists on the KB halves
+}
+
+private fun keyboardRowsSplit(side: GlassPanel, page: GlassKbPage): List<List<GlassKeySpec>> {
+    val arrowRow = listOf(
+        GlassKeySpec.Filler(0.5f),
+        GlassKeySpec.SpecialKey(GlassKeymap.KEY_LEFT, "←"),
+        GlassKeySpec.SpecialKey(GlassKeymap.KEY_DOWN, "↓"),
+        GlassKeySpec.SpecialKey(GlassKeymap.KEY_UP, "↑"),
+        GlassKeySpec.SpecialKey(GlassKeymap.KEY_RIGHT, "→"),
+        GlassKeySpec.Filler(0.5f)
+    )
+    return when {
+        side == GlassPanel.LEFT_KEYBOARD -> listOf(
+            listOf(
+                GlassKeySpec.SpecialKey(GlassKeymap.KEY_ESC, "Esc", 1.25f),
+                GlassKeySpec.CharKey('1'), GlassKeySpec.CharKey('2'), GlassKeySpec.CharKey('3'),
+                GlassKeySpec.CharKey('4'), GlassKeySpec.CharKey('5')
+            ),
+            listOf(
+                GlassKeySpec.SpecialKey(GlassKeymap.KEY_TAB, "Tab", 1.25f),
+                GlassKeySpec.CharKey('Q'), GlassKeySpec.CharKey('W'), GlassKeySpec.CharKey('E'),
+                GlassKeySpec.CharKey('R'), GlassKeySpec.CharKey('T')
+            ),
+            listOf(
+                GlassKeySpec.CharKey('A'), GlassKeySpec.CharKey('S'), GlassKeySpec.CharKey('D'),
+                GlassKeySpec.CharKey('F'), GlassKeySpec.CharKey('G')
+            ),
+            listOf(
+                GlassKeySpec.CharKey('Z'), GlassKeySpec.CharKey('X'), GlassKeySpec.CharKey('C'),
+                GlassKeySpec.CharKey('V'), GlassKeySpec.CharKey('B')
+            )
+        )
+        page == GlassKbPage.SYMBOLS -> listOf(
+            listOf(
+                GlassKeySpec.CharKey('!'), GlassKeySpec.CharKey('@'), GlassKeySpec.CharKey('#'),
+                GlassKeySpec.CharKey('$'), GlassKeySpec.CharKey('%')
+            ),
+            listOf(
+                GlassKeySpec.CharKey('^'), GlassKeySpec.CharKey('&'), GlassKeySpec.CharKey('*'),
+                GlassKeySpec.CharKey('('), GlassKeySpec.CharKey(')')
+            ),
+            listOf(
+                GlassKeySpec.CharKey('_'), GlassKeySpec.CharKey('+'), GlassKeySpec.CharKey('{'),
+                GlassKeySpec.CharKey('}'), GlassKeySpec.CharKey('|')
+            ),
+            listOf(
+                GlassKeySpec.CharKey(':'), GlassKeySpec.CharKey('"'), GlassKeySpec.CharKey('~'),
+                GlassKeySpec.CharKey('\\'), GlassKeySpec.CharKey('`')
+            ),
+            arrowRow
+        )
+        page == GlassKbPage.FKEYS -> listOf(
+            GlassKeymap.FKEY_SCANCODES.take(5).map { GlassKeySpec.SpecialKey(it, "F${it - 58}") },
+            GlassKeymap.FKEY_SCANCODES.drop(5).take(5).map { GlassKeySpec.SpecialKey(it, "F${it - 58}") },
+            listOf(
+                GlassKeySpec.SpecialKey(GlassKeymap.FKEY_SCANCODES[10], "F11"),
+                GlassKeySpec.SpecialKey(GlassKeymap.FKEY_SCANCODES[11], "F12"),
+                GlassKeySpec.Filler(1f), GlassKeySpec.Filler(1f), GlassKeySpec.Filler(1f)
+            ),
+            arrowRow
+        )
+        else -> listOf(
+            listOf(
+                GlassKeySpec.CharKey('6'), GlassKeySpec.CharKey('7'), GlassKeySpec.CharKey('8'),
+                GlassKeySpec.CharKey('9'), GlassKeySpec.CharKey('0')
+            ),
+            listOf(
+                GlassKeySpec.CharKey('Y'), GlassKeySpec.CharKey('U'), GlassKeySpec.CharKey('I'),
+                GlassKeySpec.CharKey('O'), GlassKeySpec.CharKey('P')
+            ),
+            listOf(
+                GlassKeySpec.CharKey('H'), GlassKeySpec.CharKey('J'), GlassKeySpec.CharKey('K'),
+                GlassKeySpec.CharKey('L'), GlassKeySpec.CharKey('\'')
+            ),
+            listOf(
+                GlassKeySpec.CharKey('N'), GlassKeySpec.CharKey('M'), GlassKeySpec.CharKey(','),
+                GlassKeySpec.CharKey('.'), GlassKeySpec.CharKey('/')
+            ),
+            arrowRow
+        )
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Shared row/button rendering
+// ---------------------------------------------------------------------------
+
 @Composable
 private fun KeyRow(
     keys: List<GlassKeySpec>,
@@ -217,8 +367,11 @@ private fun KeyRow(
     latches: Map<Int, StickyModifiers.Latch>,
     onCharKey: (Char) -> Unit,
     onSpecialKey: (Int) -> Unit,
-    onStickyKey: (Int) -> Unit
+    onStickyKey: (Int) -> Unit,
+    keyHeight: Dp = 42.dp,
+    thumbStyle: Boolean = false
 ) {
+    val keyCorner = if (thumbStyle) RoundedCornerShape(14.dp) else LiquidGlass.KEY_CORNER
     Row(
         modifier = Modifier.fillMaxWidth(),
         horizontalArrangement = Arrangement.spacedBy(5.dp)
@@ -231,12 +384,16 @@ private fun KeyRow(
                         label = spec.label,
                         modifier = Modifier.weight(spec.weight),
                         opacity = opacity,
+                        height = keyHeight,
+                        corner = keyCorner,
                         onPress = { onCharKey(spec.ch) }
                     )
                     is GlassKeySpec.SpecialKey -> GlassKeyButton(
                         label = spec.label,
                         modifier = Modifier.weight(spec.weight),
                         opacity = opacity,
+                        height = keyHeight,
+                        corner = keyCorner,
                         onPress = { onSpecialKey(spec.scanCode) }
                     )
                     is GlassKeySpec.StickyKey -> {
@@ -245,6 +402,8 @@ private fun KeyRow(
                             label = spec.label,
                             modifier = Modifier.weight(spec.weight),
                             opacity = opacity,
+                            height = keyHeight,
+                            corner = keyCorner,
                             active = latch == StickyModifiers.Latch.PENDING,
                             locked = latch == StickyModifiers.Latch.LOCKED,
                             onPress = { onStickyKey(spec.mod) }
@@ -265,6 +424,8 @@ private fun GlassKeyButton(
     label: String,
     modifier: Modifier = Modifier,
     opacity: Float,
+    height: Dp = 42.dp,
+    corner: RoundedCornerShape = LiquidGlass.KEY_CORNER,
     active: Boolean = false,
     locked: Boolean = false,
     onPress: () -> Unit
@@ -283,15 +444,15 @@ private fun GlassKeyButton(
 
     Box(
         modifier = modifier
-            .height(44.dp)
-            .clip(LiquidGlass.KEY_CORNER)
+            .height(height)
+            .clip(corner)
             .background(LiquidGlass.keyCapBackground(active, locked))
             .border(
                 1.dp,
                 Brush.linearGradient(
                     listOf(Color.White.copy(alpha = 0.22f), Color.White.copy(alpha = 0.06f))
                 ),
-                LiquidGlass.KEY_CORNER
+                corner
             )
             .pointerInput(label) {
                 detectTapGestures {
