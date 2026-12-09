@@ -123,25 +123,41 @@ class InputDispatcherTest {
     fun testMouseSourceFingerToolTypeRoutedToPointerPath() {
         dispatcher.configureSurfaceScale(1.6f)
         // A mouse driver that reports TOOL_TYPE_FINGER but carries SOURCE_MOUSE.
-        val mockEvent = mock(MotionEvent::class.java)
-        `when`(mockEvent.getToolType(0)).thenReturn(MotionEvent.TOOL_TYPE_FINGER)
-        `when`(mockEvent.getAxisValue(MotionEvent.AXIS_RELATIVE_X)).thenReturn(0f)
-        `when`(mockEvent.getAxisValue(MotionEvent.AXIS_RELATIVE_Y)).thenReturn(0f)
-        `when`(mockEvent.x).thenReturn(800f)
-        `when`(mockEvent.y).thenReturn(600f)
-        `when`(mockEvent.buttonState).thenReturn(MotionEvent.BUTTON_PRIMARY)
-        `when`(mockEvent.actionMasked).thenReturn(MotionEvent.ACTION_DOWN)
-        `when`(mockEvent.actionIndex).thenReturn(0)
-        `when`(mockEvent.pointerCount).thenReturn(1)
-        `when`(mockEvent.isFromSource(android.view.InputDevice.SOURCE_MOUSE)).thenReturn(true)
+        val hoverEvent = mock(MotionEvent::class.java)
+        `when`(hoverEvent.getToolType(0)).thenReturn(MotionEvent.TOOL_TYPE_FINGER)
+        `when`(hoverEvent.getAxisValue(MotionEvent.AXIS_RELATIVE_X)).thenReturn(0f)
+        `when`(hoverEvent.getAxisValue(MotionEvent.AXIS_RELATIVE_Y)).thenReturn(0f)
+        `when`(hoverEvent.x).thenReturn(800f)
+        `when`(hoverEvent.y).thenReturn(600f)
+        `when`(hoverEvent.buttonState).thenReturn(0)
+        `when`(hoverEvent.actionMasked).thenReturn(MotionEvent.ACTION_HOVER_MOVE)
+        `when`(hoverEvent.isFromSource(android.view.InputDevice.SOURCE_MOUSE)).thenReturn(true)
 
-        val handled = dispatcher.handleMotionEvent(mockEvent, 3200, 2136)
-        assertTrue(handled)
+        dispatcher.handleMotionEvent(hoverEvent, 3200, 2136)
 
-        // Routed through the pointer path: coords divided by scale, button -> BTN_LEFT (272).
+        // Routed through the pointer path: coords divided by scale.
         assertEquals(500f, serverManager.mockPointer.x, 0.001f)
         assertEquals(375f, serverManager.mockPointer.y, 0.001f)
+
+        // TASK-063: the same source's touch-like click (ACTION_DOWN) must still route
+        // to the pointer path (button, not touch) — but WITHOUT moving the pointer,
+        // even when its coords differ from the hover position.
+        val downEvent = mock(MotionEvent::class.java)
+        `when`(downEvent.getToolType(0)).thenReturn(MotionEvent.TOOL_TYPE_FINGER)
+        `when`(downEvent.getAxisValue(MotionEvent.AXIS_RELATIVE_X)).thenReturn(0f)
+        `when`(downEvent.getAxisValue(MotionEvent.AXIS_RELATIVE_Y)).thenReturn(0f)
+        `when`(downEvent.x).thenReturn(9999f)
+        `when`(downEvent.y).thenReturn(8888f)
+        `when`(downEvent.buttonState).thenReturn(MotionEvent.BUTTON_PRIMARY)
+        `when`(downEvent.actionMasked).thenReturn(MotionEvent.ACTION_DOWN)
+        `when`(downEvent.isFromSource(android.view.InputDevice.SOURCE_MOUSE)).thenReturn(true)
+
+        val handled = dispatcher.handleMotionEvent(downEvent, 3200, 2136)
+        assertTrue(handled)
+
         assertEquals(272, serverManager.mockPointer.buttonMask)
+        assertEquals(500f, serverManager.mockPointer.x, 0.001f)
+        assertEquals(375f, serverManager.mockPointer.y, 0.001f)
         // Must NOT fall into the touch path.
         assertEquals(0, serverManager.mockTouchEvents.size)
     }
@@ -209,6 +225,8 @@ class InputDispatcherTest {
         `when`(mockEvent.x).thenReturn(450f)
         `when`(mockEvent.y).thenReturn(650f)
         `when`(mockEvent.buttonState).thenReturn(MotionEvent.BUTTON_PRIMARY)
+        // TASK-063: absolute coordinates position the pointer for MOTION events only.
+        `when`(mockEvent.actionMasked).thenReturn(MotionEvent.ACTION_HOVER_MOVE)
 
         val handled = dispatcher.handleMotionEvent(mockEvent, 1920, 1080)
         assertTrue(handled)
@@ -441,5 +459,193 @@ class InputDispatcherTest {
         assertTrue(handled)
         assertEquals(1, serverManager.mockKeyEvents.size)
         assertEquals(109, serverManager.mockKeyEvents[0].scanCode)
+    }
+
+    // --- TASK-063: physical-mouse click must never warp the cursor ----------------
+    //
+    // Real-mouse delivery: hover via ACTION_HOVER_MOVE (onHoverEvent) or captured
+    // ACTION_MOVE with relative deltas (onCapturedPointerEvent, GAMING_RAW); clicks via
+    // ACTION_BUTTON_PRESS/ACTION_BUTTON_RELEASE (onGenericMotionEvent, standard AOSP)
+    // and/or touch-like ACTION_DOWN/ACTION_UP (onTouchEvent, e.g. HyperOS). Button
+    // transitions may carry stale/mismatched coordinates — they must never reposition
+    // the pointer; motion events own positioning.
+
+    private fun mouseEvent(
+        action: Int,
+        x: Float,
+        y: Float,
+        buttonState: Int = 0,
+        relX: Float = 0f,
+        relY: Float = 0f,
+        toolType: Int = MotionEvent.TOOL_TYPE_MOUSE
+    ): MotionEvent = mock(MotionEvent::class.java).apply {
+        `when`(this.getToolType(0)).thenReturn(toolType)
+        `when`(this.actionMasked).thenReturn(action)
+        `when`(this.x).thenReturn(x)
+        `when`(this.y).thenReturn(y)
+        `when`(this.buttonState).thenReturn(buttonState)
+        `when`(this.getAxisValue(MotionEvent.AXIS_RELATIVE_X)).thenReturn(relX)
+        `when`(this.getAxisValue(MotionEvent.AXIS_RELATIVE_Y)).thenReturn(relY)
+        `when`(this.isFromSource(android.view.InputDevice.SOURCE_MOUSE)).thenReturn(true)
+    }
+
+    @Test
+    fun testRealMouseStandardButtonClickDoesNotWarpCursor() {
+        dispatcher.configureSurfaceScale(1.6f)
+        // HOVER_MOVE to (1600, 1200) View px -> guest logical (1000, 750).
+        dispatcher.handleMotionEvent(
+            mouseEvent(MotionEvent.ACTION_HOVER_MOVE, 1600f, 1200f), 3200, 2136
+        )
+        assertEquals(1000f, serverManager.mockPointer.x, 0.001f)
+        assertEquals(750f, serverManager.mockPointer.y, 0.001f)
+
+        // Standard AOSP button events with stale/zero coords: click, never reposition.
+        dispatcher.handleMotionEvent(
+            mouseEvent(MotionEvent.ACTION_BUTTON_PRESS, 0f, 0f, MotionEvent.BUTTON_PRIMARY),
+            3200, 2136
+        )
+        assertEquals(1000f, serverManager.mockPointer.x, 0.001f)
+        assertEquals(750f, serverManager.mockPointer.y, 0.001f)
+        assertEquals(272, serverManager.mockPointer.buttonMask)
+
+        dispatcher.handleMotionEvent(
+            mouseEvent(MotionEvent.ACTION_BUTTON_RELEASE, 0f, 0f, 0), 3200, 2136
+        )
+        assertEquals(1000f, serverManager.mockPointer.x, 0.001f)
+        assertEquals(750f, serverManager.mockPointer.y, 0.001f)
+        assertEquals(0, serverManager.mockPointer.buttonMask)
+    }
+
+    @Test
+    fun testRealMouseTouchLikeClickDoesNotWarpCursor() {
+        dispatcher.configureSurfaceScale(1.6f)
+        dispatcher.handleMotionEvent(
+            mouseEvent(MotionEvent.ACTION_HOVER_MOVE, 1600f, 1200f), 3200, 2136
+        )
+        // HyperOS-style touch-like mouse click: coords differing from the hover
+        // position must not warp the cursor, and must not hit the touch path.
+        dispatcher.handleMotionEvent(
+            mouseEvent(
+                MotionEvent.ACTION_DOWN, 2400f, 1800f, MotionEvent.BUTTON_PRIMARY,
+                toolType = MotionEvent.TOOL_TYPE_FINGER
+            ),
+            3200, 2136
+        )
+        assertEquals(1000f, serverManager.mockPointer.x, 0.001f)
+        assertEquals(750f, serverManager.mockPointer.y, 0.001f)
+        assertEquals(272, serverManager.mockPointer.buttonMask)
+        assertEquals(0, serverManager.mockTouchEvents.size)
+
+        dispatcher.handleMotionEvent(
+            mouseEvent(
+                MotionEvent.ACTION_UP, 2400f, 1800f, 0,
+                toolType = MotionEvent.TOOL_TYPE_FINGER
+            ),
+            3200, 2136
+        )
+        assertEquals(1000f, serverManager.mockPointer.x, 0.001f)
+        assertEquals(750f, serverManager.mockPointer.y, 0.001f)
+        assertEquals(0, serverManager.mockPointer.buttonMask)
+    }
+
+    @Test
+    fun testCapturedMouseClickDoesNotWarpAccumulatedPosition() {
+        dispatcher.configureSurfaceScale(1.6f)
+        // GAMING_RAW pointer capture: movement arrives as relative deltas which the
+        // native side accumulates into the pointer position (mirrored by the mock).
+        dispatcher.handleMotionEvent(
+            mouseEvent(MotionEvent.ACTION_MOVE, 0f, 0f, relX = 160f, relY = 80f),
+            3200, 2136
+        )
+        assertEquals(100f, serverManager.mockPointer.x, 0.001f) // 160 / 1.6
+        assertEquals(50f, serverManager.mockPointer.y, 0.001f)  // 80 / 1.6
+
+        // Captured ACTION_DOWN: dx=dy=0 with raw View coords that do NOT match the
+        // accumulated position — must not overwrite it.
+        dispatcher.handleMotionEvent(
+            mouseEvent(MotionEvent.ACTION_DOWN, 9999f, 8888f, MotionEvent.BUTTON_PRIMARY),
+            3200, 2136
+        )
+        assertEquals(272, serverManager.mockPointer.buttonMask)
+        assertEquals(100f, serverManager.mockPointer.x, 0.001f)
+        assertEquals(50f, serverManager.mockPointer.y, 0.001f)
+
+        dispatcher.handleMotionEvent(
+            mouseEvent(MotionEvent.ACTION_UP, 9999f, 8888f, 0), 3200, 2136
+        )
+        assertEquals(0, serverManager.mockPointer.buttonMask)
+        assertEquals(100f, serverManager.mockPointer.x, 0.001f)
+        assertEquals(50f, serverManager.mockPointer.y, 0.001f)
+    }
+
+    @Test
+    fun testRealMouseDragStillMovesCursorWhileButtonHeld() {
+        dispatcher.configureSurfaceScale(1.6f)
+        dispatcher.handleMotionEvent(
+            mouseEvent(MotionEvent.ACTION_HOVER_MOVE, 1600f, 1200f), 3200, 2136
+        )
+        dispatcher.handleMotionEvent(
+            mouseEvent(MotionEvent.ACTION_DOWN, 1600f, 1200f, MotionEvent.BUTTON_PRIMARY),
+            3200, 2136
+        )
+        assertEquals(272, serverManager.mockPointer.buttonMask)
+
+        // Motion events still reposition the pointer while the button is held.
+        dispatcher.handleMotionEvent(
+            mouseEvent(MotionEvent.ACTION_MOVE, 1800f, 1300f, MotionEvent.BUTTON_PRIMARY),
+            3200, 2136
+        )
+        assertEquals(1125f, serverManager.mockPointer.x, 0.001f)  // 1800 / 1.6
+        assertEquals(812.5f, serverManager.mockPointer.y, 0.001f) // 1300 / 1.6
+
+        dispatcher.handleMotionEvent(
+            mouseEvent(MotionEvent.ACTION_UP, 1800f, 1300f, 0), 3200, 2136
+        )
+        assertEquals(1125f, serverManager.mockPointer.x, 0.001f)
+        assertEquals(812.5f, serverManager.mockPointer.y, 0.001f)
+        assertEquals(0, serverManager.mockPointer.buttonMask)
+    }
+
+    @Test
+    fun testCapturedMouseDragAppliesRelativeDeltasWithButtonHeld() {
+        dispatcher.configureSurfaceScale(1.6f)
+        dispatcher.handleMotionEvent(
+            mouseEvent(MotionEvent.ACTION_MOVE, 0f, 0f, relX = 160f), 3200, 2136
+        ) // x = 100
+        dispatcher.handleMotionEvent(
+            mouseEvent(MotionEvent.ACTION_DOWN, 0f, 0f, MotionEvent.BUTTON_PRIMARY),
+            3200, 2136
+        )
+        dispatcher.handleMotionEvent(
+            mouseEvent(
+                MotionEvent.ACTION_MOVE, 0f, 0f, MotionEvent.BUTTON_PRIMARY, relX = 160f
+            ),
+            3200, 2136
+        ) // x = 200
+        dispatcher.handleMotionEvent(
+            mouseEvent(MotionEvent.ACTION_UP, 0f, 0f, 0), 3200, 2136
+        )
+        assertEquals(200f, serverManager.mockPointer.x, 0.001f)
+        assertEquals(0, serverManager.mockPointer.buttonMask)
+    }
+
+    @Test
+    fun testInjectedMouseTapStillClicksWithoutWarping() {
+        dispatcher.configureSurfaceScale(1.6f)
+        dispatcher.handleMotionEvent(
+            mouseEvent(MotionEvent.ACTION_HOVER_MOVE, 800f, 600f), 3200, 2136
+        ) // (500, 375)
+        // `input mouse tap` injects ACTION_DOWN/ACTION_UP with buttonState=0.
+        dispatcher.handleMotionEvent(
+            mouseEvent(MotionEvent.ACTION_DOWN, 800f, 600f, 0), 3200, 2136
+        )
+        assertEquals(272, serverManager.mockPointer.buttonMask)
+        dispatcher.handleMotionEvent(
+            mouseEvent(MotionEvent.ACTION_UP, 800f, 600f, 0), 3200, 2136
+        )
+        assertEquals(0, serverManager.mockPointer.buttonMask)
+        // Hover position retained — the tap no longer (re)positions the cursor.
+        assertEquals(500f, serverManager.mockPointer.x, 0.001f)
+        assertEquals(375f, serverManager.mockPointer.y, 0.001f)
     }
 }

@@ -217,6 +217,23 @@ class InputDispatcher(
     private fun dispatchMouseEvent(event: MotionEvent, surfaceWidth: Int = 0, surfaceHeight: Int = 0) {
         val scale = if (surfaceWidth > 0) viewScale() else 1f
 
+        // TASK-063 (physical mouse click teleport): a real mouse delivers clicks as
+        // ACTION_BUTTON_PRESS/ACTION_BUTTON_RELEASE (onGenericMotionEvent, standard AOSP)
+        // and/or touch-like ACTION_DOWN/ACTION_UP (onTouchEvent, e.g. HyperOS). The x/y
+        // carried by these button transitions is NOT guaranteed to match the live guest
+        // cursor position: captured-pointer button events carry raw View-space coords that
+        // lag the natively delta-accumulated position (GAMING_RAW), and OEM touch-like
+        // mouse events can carry stale/relative coords. Re-sending them via
+        // sendPointerAbsolute teleports the cursor on every click. Desktop parity: the
+        // pointer is moved by motion events only — button events just click. The guest
+        // ordering (last hover motion -> button) is preserved by the existing flushes:
+        // WaylandSurfaceView.flushPendingMotion() before dispatch + the native
+        // sendPointerButton() pre-flush (wayland_input.cpp).
+        val isButtonTransition = event.actionMasked == MotionEvent.ACTION_DOWN ||
+            event.actionMasked == MotionEvent.ACTION_UP ||
+            event.actionMasked == MotionEvent.ACTION_BUTTON_PRESS ||
+            event.actionMasked == MotionEvent.ACTION_BUTTON_RELEASE
+
         val dx = event.getAxisValue(MotionEvent.AXIS_RELATIVE_X)
         val dy = event.getAxisValue(MotionEvent.AXIS_RELATIVE_Y)
 
@@ -228,9 +245,13 @@ class InputDispatcher(
         // so they must be divided by the same scale or the cursor drifts at a 1.6x rate
         // while absolute clicks land correctly — the "hover vs click scale parity"
         // break (cursor teleports by exactly x1.6 when capture/relative motion is active).
+        //
+        // Deltas are incremental, so they stay applied for every mouse event including
+        // button transitions (drag-to-click under pointer capture). Absolute position
+        // updates are restricted to motion events (TASK-063).
         if (dx != 0f || dy != 0f) {
             serverManager.sendPointerDelta(dx / scale, dy / scale)
-        } else {
+        } else if (!isButtonTransition) {
             serverManager.sendPointerAbsolute(event.x / scale, event.y / scale)
         }
 

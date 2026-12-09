@@ -349,6 +349,11 @@ class WaylandServerManager {
         } else {
             mockPointer.dx = dx
             mockPointer.dy = dy
+            // Mirror the native accumulator (wayland_input.cpp sendPointerMotion):
+            // relative motion MOVES the tracked pointer position, it never replaces
+            // it. Keeps JVM-harness assertions faithful for capture-mode mouse tests.
+            mockPointer.x = (mockPointer.x + dx).coerceIn(0f, mockWidth.toFloat())
+            mockPointer.y = (mockPointer.y + dy).coerceIn(0f, mockHeight.toFloat())
         }
     }
 
