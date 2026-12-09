@@ -113,6 +113,9 @@ void WaylandClipboardRelay::notifyHostClipboard(const std::string& mime, const s
         m_pendingMime = mime;
         m_pendingBytes = data;
     }
+    // TASK-064: liveness marker — the host clipboard reached the relay and is queued
+    // for delivery to the compositor (followed by "selection pushed" once bound).
+    LOGI("ClipboardRelay: host clipboard queued (mime=%s, %zu bytes)", mime.c_str(), data.size());
     wakeLoop();
 }
 
@@ -216,7 +219,13 @@ void WaylandClipboardRelay::sendBind(uint32_t name, const char* iface, uint32_t 
 }
 
 void WaylandClipboardRelay::pushSelectionToCompositor(const std::string& mime, const std::vector<uint8_t>& data) {
-    if (m_sockFd < 0 || m_mgrId == 0 || m_devId == 0 || data.empty()) return;
+    if (m_sockFd < 0 || m_mgrId == 0 || m_devId == 0 || data.empty()) {
+        // TASK-064: liveness marker — should not happen once bound (callers gate on
+        // m_devId); visible in logcat if it ever does.
+        LOGW("ClipboardRelay: cannot push selection yet (sock=%d mgr=%u dev=%u bytes=%zu)",
+             m_sockFd, m_mgrId, m_devId, data.size());
+        return;
+    }
 
     uint32_t srcId = m_nextObjId++;
     m_sourceBytes[srcId] = data;
@@ -245,6 +254,11 @@ void WaylandClipboardRelay::pushSelectionToCompositor(const std::string& mime, c
     appendUint32(selBody, srcId);
     sendPacket(makeMsg(m_devId, 0, selBody));
     m_activeSourceId = srcId;
+    // TASK-064: THE host->guest delivery marker — the selection was actually pushed to
+    // the compositor (wayland-1) over zwlr_data_control. Guest apps (kitty etc.) see
+    // this selection at their next paste.
+    LOGI("ClipboardRelay: selection pushed to compositor via zwlr_data_control (mime=%s, %zu bytes, srcId=%u)",
+         mime.c_str(), data.size(), srcId);
 }
 
 void WaylandClipboardRelay::handleMessage(uint32_t objId, uint16_t opcode, const uint8_t* payload, size_t payloadLen) {

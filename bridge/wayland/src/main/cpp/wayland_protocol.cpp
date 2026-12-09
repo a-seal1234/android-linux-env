@@ -826,11 +826,20 @@ void WaylandSurfaceServer::dispatchMessage(WaylandClient& client, uint32_t objId
                 }
             }
             if (sourceId == 0) {
+                // TASK-064 (P1): the guest gave up its selection
+                // (wl_data_device.set_selection(NULL)). Reset ONLY the active-source
+                // tracking here — the shared clipboard state is intentionally
+                // preserved. Wiping m_clipboardMime/m_clipboardBytes used to leave the
+                // state half-clear: the dirty flag stayed false (Android was never
+                // told about the clear), broadcastClipboardOfferLocked early-returned
+                // on the empty mime (no offer to any new client until the next
+                // setHostClipboard), and a host clipboard JUST PUSHED from Android was
+                // destroyed by an unrelated guest clear. The bridge treats the
+                // clipboard as a "last content" cache; a NULL selection from one guest
+                // app must not purge it. (Mirroring a real clear to Android would need
+                // ClipboardManager.clearPrimaryClip() — API 33 > minSdk 29 — deferred.)
                 m_activeDataSourceClientFd = -1;
                 m_activeDataSourceId = 0;
-                std::lock_guard<std::mutex> cbLock(m_clipboardMutex);
-                m_clipboardMime.clear();
-                m_clipboardBytes.clear();
                 return;
             }
             m_activeDataSourceClientFd = client.fd;
@@ -1151,19 +1160,28 @@ void WaylandSurfaceServer::broadcastClipboardOfferLocked(int excludeClientFd) {
 }
 
 void WaylandSurfaceServer::setHostClipboard(const std::string& mime, const std::vector<uint8_t>& data) {
+    bool unchanged = false;
     {
         std::lock_guard<std::mutex> cbLock(m_clipboardMutex);
-        if (mime == m_clipboardMime && data == m_clipboardBytes) {
-            return;
+        unchanged = (mime == m_clipboardMime && data == m_clipboardBytes);
+        if (!unchanged) {
+            m_clipboardMime = mime;
+            m_clipboardBytes = data;
+            m_clipboardDirtyForHost = false;
         }
-        m_clipboardMime = mime;
-        m_clipboardBytes = data;
-        m_clipboardDirtyForHost = false;
     }
-    {
+    if (!unchanged) {
         std::lock_guard<std::recursive_mutex> srvLock(m_mutex);
         broadcastClipboardOfferLocked(-1);
     }
+    // TASK-064: always notify the relay, even when the server-side state is unchanged.
+    // The relay push is idempotent (it re-sets the Hyprland selection) and is the only
+    // way the guest re-receives the host clipboard after an app switch — the Kotlin
+    // side force re-pushes identical text on window-focus gain / lifecycle resume.
+    // Early-returning here used to silently strand the guest with a stale/empty
+    // selection. Log line doubles as the host->guest liveness marker in logcat.
+    LOGI("Clipboard: setHostClipboard from Android (mime=%s, %zu bytes, unchanged=%d)",
+         mime.c_str(), data.size(), unchanged ? 1 : 0);
     m_clipboardRelay.notifyHostClipboard(mime, data);
 }
 
@@ -1176,6 +1194,10 @@ void WaylandSurfaceServer::onGuestClipboardData(const std::string& mime, const s
         m_clipboardMime = mime;
         m_clipboardBytes = data;
         m_clipboardDirtyForHost = true;
+        // TASK-064: liveness marker for the guest->host direction (the relay observed a
+        // real Hyprland selection change and handed the data over).
+        LOGI("Clipboard: guest selection received from relay (mime=%s, %zu bytes)",
+             mime.c_str(), data.size());
     }
     std::lock_guard<std::recursive_mutex> srvLock(m_mutex);
     broadcastClipboardOfferLocked(-1);

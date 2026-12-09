@@ -634,6 +634,14 @@ void WaylandSurfaceServer::eventLoop() {
             for (int fd : deadFds) {
                 auto it = m_clients.find(fd);
                 if (it != m_clients.end()) {
+                    // TASK-064: do not leave the server-side active data-source
+                    // tracking pointing at a disconnected client — a stale fd/id
+                    // would confuse the next set_selection (cancelled would be sent
+                    // to a closed fd). Must run before cleanup() closes the fd.
+                    if (m_activeDataSourceClientFd == fd) {
+                        m_activeDataSourceClientFd = -1;
+                        m_activeDataSourceId = 0;
+                    }
                     it->second.cleanup();
                     m_clients.erase(it);
                 }

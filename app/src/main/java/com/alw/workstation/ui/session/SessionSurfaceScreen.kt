@@ -80,37 +80,54 @@ fun SessionSurfaceScreen(
     }
 
     // TASK-031: Bi-directional Android ClipboardManager <-> Wayland wl_data_device sync
+    // TASK-064: the sync state machine lives in ClipboardSyncController — per-direction
+    // dedupe + verified guest->Android writes — so a copy landing while the app is
+    // backgrounded is retried instead of silently lost ("clipboard lost when switching
+    // apps"). Focus gain / resume force re-push the host clipboard to the guest.
     val view = LocalView.current
     val lifecycleOwner = androidx.lifecycle.compose.LocalLifecycleOwner.current
-    val lastSyncedClipboard = remember { arrayOf<String?>(null) }
-    val pushAndroidToWayland = remember(context, serverManager) {
-        {
-            runCatching {
-                val cm = context.getSystemService(android.content.Context.CLIPBOARD_SERVICE) as? android.content.ClipboardManager
-                val text = cm?.primaryClip?.takeIf { it.itemCount > 0 }?.getItemAt(0)?.coerceToText(context)?.toString()
-                if (!text.isNullOrEmpty() && text != lastSyncedClipboard[0]) {
-                    lastSyncedClipboard[0] = text
-                    serverManager.setHostClipboardText(text)
-                }
-            }
-        }
+    val clipboardSync = remember(context, serverManager, view) {
+        val cm = context.getSystemService(android.content.Context.CLIPBOARD_SERVICE) as? android.content.ClipboardManager
+        ClipboardSyncController(
+            readHostClipboard = {
+                runCatching {
+                    cm?.primaryClip?.takeIf { it.itemCount > 0 }
+                        ?.getItemAt(0)?.coerceToText(context)?.toString()
+                }.getOrNull()
+            },
+            writeHostClipboard = { text ->
+                runCatching {
+                    cm?.setPrimaryClip(android.content.ClipData.newPlainText("ALW", text))
+                    // Read-back verification: on Android 10+ setPrimaryClip fails
+                    // silently (no exception) when the app lacks window focus, so the
+                    // write only counts as synced when it actually landed.
+                    cm?.primaryClip?.takeIf { it.itemCount > 0 }
+                        ?.getItemAt(0)?.coerceToText(context)?.toString() == text
+                }.getOrDefault(false)
+            },
+            pushToGuest = { text -> serverManager.setHostClipboardText(text) },
+            hasWindowFocus = { view.hasWindowFocus() },
+        )
     }
-    DisposableEffect(context, serverManager, view, lifecycleOwner) {
+    DisposableEffect(context, serverManager, view, lifecycleOwner, clipboardSync) {
         val cm = context.getSystemService(android.content.Context.CLIPBOARD_SERVICE) as? android.content.ClipboardManager
         val listener = android.content.ClipboardManager.OnPrimaryClipChangedListener {
-            pushAndroidToWayland()
+            clipboardSync.onHostClipboardChanged()
         }
         val focusListener = android.view.ViewTreeObserver.OnWindowFocusChangeListener { focused ->
             if (focused) {
-                pushAndroidToWayland()
+                clipboardSync.onWindowFocusGained()
             }
         }
         val lifecycleObserver = androidx.lifecycle.LifecycleEventObserver { _, event ->
             if (event == androidx.lifecycle.Lifecycle.Event.ON_RESUME) {
-                view.post { pushAndroidToWayland() }
+                // Resume behaves like focus acquisition: force re-establish the host
+                // clipboard on the guest side (the controller skips it while a guest
+                // copy is pending — the guest action is the fresher one).
+                view.post { clipboardSync.onWindowFocusGained() }
             }
         }
-        pushAndroidToWayland()
+        clipboardSync.onHostClipboardChanged()
         cm?.addPrimaryClipChangedListener(listener)
         view.viewTreeObserver.addOnWindowFocusChangeListener(focusListener)
         lifecycleOwner.lifecycle.addObserver(lifecycleObserver)
@@ -120,16 +137,10 @@ fun SessionSurfaceScreen(
             lifecycleOwner.lifecycle.removeObserver(lifecycleObserver)
         }
     }
-    androidx.compose.runtime.LaunchedEffect(context, serverManager) {
-        val cm = context.getSystemService(android.content.Context.CLIPBOARD_SERVICE) as? android.content.ClipboardManager
+    androidx.compose.runtime.LaunchedEffect(context, serverManager, clipboardSync) {
         while (true) {
             val guestText = serverManager.pollGuestClipboardText()
-            if (!guestText.isNullOrEmpty() && guestText != lastSyncedClipboard[0]) {
-                lastSyncedClipboard[0] = guestText
-                runCatching {
-                    cm?.setPrimaryClip(android.content.ClipData.newPlainText("ALW", guestText))
-                }
-            }
+            clipboardSync.onGuestClipboardPolled(guestText)
             kotlinx.coroutines.delay(400)
         }
     }

@@ -406,11 +406,17 @@ class WaylandServerManager {
         }
     }
 
-    /** TASK-031: Push host Android clipboard text to Wayland `wl_data_device` clients. */
-    fun setHostClipboardText(text: String) {
+    /**
+     * TASK-031: Push host Android clipboard text to Wayland `wl_data_device` clients.
+     * TASK-064: returns true when the push was dispatched to the native server, so the
+     * Kotlin sync controller only advances its dedupe key on a real dispatch.
+     */
+    fun setHostClipboardText(text: String): Boolean {
         if (isNativeLoaded && text.isNotEmpty()) {
             nativeSetHostClipboard("text/plain;charset=utf-8", text.toByteArray(Charsets.UTF_8))
+            return true
         }
+        return false
     }
 
     /** TASK-031: Poll guest Wayland `wl_data_source` selection text for Android `ClipboardManager`. */
