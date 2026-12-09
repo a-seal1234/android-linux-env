@@ -54,6 +54,17 @@
 #define AT_FDCWD -100
 #endif
 
+/* TASK-058 Phase 2: seccomp SIGSYS disambiguation contract. The RET_TRAP
+ * filter bakes this magic into the low 16 data bits; the kernel delivers it
+ * as siginfo_t.si_errno with si_code == SYS_SECCOMP (host-verified
+ * 2026-12-09, x86_64 testbed — the mechanism is kernel-version stable).
+ * SIGSYS without the magic keeps the historical -ENOSYS behavior (Android
+ * Zygote domain blocks). */
+#define VFS_TRAP_MAGIC 0x5646
+#ifndef SYS_SECCOMP
+#define SYS_SECCOMP 1 /* asm-generic/siginfo.h si_code for seccomp SIGSYS */
+#endif
+
 /* TASK-057 Phase 1: namespace flags stripped from clone()/clone3 before the
  * kernel sees them — the Android app domain cannot create namespaces, and
  * unmasked clones die with SIGSYS/EPERM (Chromium-class sandboxed children).
@@ -275,6 +286,34 @@ bool is_proc_self_exe(const char *path);
  * reverse translation (path-leak guard). */
 bool is_proc_fd_or_cwd_path(const char *path);
 ssize_t handle_proc_self_exe(int dirfd, const char *pathname, char *buf, size_t bufsiz);
+
+/* TASK-058: alternate app-tree spellings cached by vfs_core.c init
+ * (/data/user/0 <-> /data/data) — needed by the SIGSYS dispatcher's
+ * async-safe reverse translation (see alw_alt_app_spelling). */
+extern char g_profile_root_alt[PATH_MAX];
+extern char g_fakefs_root_alt[PATH_MAX];
+
+/* TASK-058 Phase 2: selective seccomp RET_TRAP -> SIGSYS (vfs_seccomp.c).
+ * true once the filter is installed AND active (env gate + install success);
+ * the SIGSYS handler dispatches on it plus the si_errno magic. */
+extern bool g_vfs_seccomp_active;
+
+/* Raw aarch64 syscall helper: inline asm `svc #0` (x8 = nr, x0-x5 = args),
+ * __attribute__((noinline)) so the IP stays inside libvfs_preload.so's
+ * PT_LOAD range (the BPF filter's IP-bypass depends on it). Unlike the
+ * raw_syscall6() static inline above, this returns the RAW kernel result
+ * (negative errno in x0 on failure, no errno conversion) — the SIGSYS
+ * dispatcher needs the raw convention to forge regs[0]. Used for the
+ * seccomp filter install (bypasses the fake seccomp()/prctl() PLT hooks)
+ * and for every syscall executed inside the SIGSYS handler. */
+long vfs_raw_syscall6(long nr, long a0, long a1, long a2, long a3, long a4, long a5);
+
+/* SIGSYS dispatcher core (async-signal-safe: stack buffers +
+ * vfs_raw_syscall6 only — no malloc/stdio/snprintf). Reads nr/args from
+ * uc_mcontext, translates/forges, writes regs[0]. NO pc adjustment: the
+ * kernel 6.6.118 signal frame already saves PC = SVC+4 (device-measured,
+ * TASK-058) — sigreturn resumes past the trapped SVC by itself. */
+void vfs_seccomp_dispatch(siginfo_t *info, ucontext_t *uc);
 
 /* Proc mount table helpers */
 int is_proc_mount_table(const char *path);

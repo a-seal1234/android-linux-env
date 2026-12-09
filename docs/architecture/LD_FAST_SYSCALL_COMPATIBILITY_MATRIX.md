@@ -236,9 +236,9 @@ Source refs are `file:line` against the audited revision (see §8 for the audit 
 | `alw-ahb.sock` Zero-Copy AHB pool | N/A (PRoot path has no pool client; host server started regardless) | **Covered** — client `vfs_dri.c:496–649` (`ALW_AHB_POOL` kill switch `:515–523`, `ALW_AHB_DEBUG` `:528–550`, `ALW_AHB_SOCKET` connect through UDS translation `:563–576`, SCM_RIGHTS fd receipt `:596–604`); host pool server + `presentAhbDirectScanout` in `wayland_bridge` (TASK-049; `ALW_AHB_SOCKET` exported `ProotRunner.kt:391`); phase-3 verified 600/600 pooled frames, zero mmap fallback | 2–7 ms/frame CPU `mmap`+`glTexSubImage2D` upload eliminated; tearing guard via v2 release | — |
 | `libtva_drm_shim_wayland.so` (termux-va libdrm interposer) | N/A under bare PRoot; mirrored for isolated PRoot spawns (`ProotRunner.kt:317–338`, TASK-054) | **Covered (global LD_PRELOAD)** — appended strictly after `libvfs_preload.so` when present, `LdFastRunner.kt:195–212` (TASK-048 Phase 4); termux-va env `LIBVA_DRIVER_NAME=termuxva`, `TERMUX_VA_BRIDGE=1`, `TERMUX_VA_GPU_BACKEND=kgsl`, `TERMUX_VA_SOCKET=/tmp/termux-va/termux-va.sock`, `MOZ_DRM_DEVICE=/dev/kgsl-3d0` `:108–121` | `vainfo`/ffmpeg/mpv/kdenlive/Firefox HW decode+encode via host `AMediaCodec` daemon (14128-capability profile, TASK-054 round 4); isolated PRoot spawn parity fix (TASK-054: `ProotRunner` previously dropped the wrapper's preload) | — |
 | `/proc/bus/pci` (gfxtest pre-check) | Partial (FakeFS staging + binds) | **Covered (conditional overlay)** — `vfs_core.c:445–474` (TASK-054 round 4) | Firefox HW-decode blocklist chain (`pcilib: Cannot open /proc/bus/pci/devices` → exit 1 → `FEATURE_FAILURE_GLXTEST_FAILED`) | — |
-| **Raw inline `svc #0` — Bun / `opencode`** | Full (ptrace intercepts everything — why opencode works under PRoot) | **Bypassed by inline svc** — split-brain proven: raw `statx`/`openat` existence checks hit the **host** view (ENOENT) while PLT `mkdir` hits the **guest** view (EEXIST) → unhandled `PlatformError: AlreadyExists` (TASK-055 addendum §3). Current mitigation: router forces `EXEC_KIND_STATIC_ELF` for basenames `opencode`/`bun`/`bunx` (`vfs_exec_syscall.c:68–76`, comment `:69–70`) → `static_proot` branch spawns `lib_proot.so -0 -r <rootfs>` + FakeFS binds (`:467–517`); native loader-direct probes show the 218 MB ET_EXEC otherwise loads/parses/runs fine (addendum §2–3) | Tablet-side `opencode` agent (the dependency that forces PRoot fallback today); any Bun-compiled CLI | **Phase 2**: selective `SECCOMP_RET_TRAP`→SIGSYS inside `libvfs_preload`, router-gated to the Bun class, per-child filter (seccomp is inherited across fork/exec), SIGSYS handler translates paths and resumes — reuses the existing `sigsys_enosys_handler` infrastructure (`vfs_core.c:245–278`); chroot-ng's `unistd_check` table is the ready reference (TASK-055 addendum §0, §4) |
-| Raw inline `svc #0` — Go runtime | Full | **Partial** — `syscall()` users covered (`vfs_exec_syscall.c:715`); Go's own runtime asm syscalls (e.g. `getdents64`, some `futex`/`rt_sig*` paths) bypass PLT hooks | Go CLIs that stat/enumerate guest paths may see host views | Phase 2 (same trap set); audit per-app |
-| Raw inline `svc #0` — Rust (`libc::syscall`, `std` fs ops) | Full | **Partial** — `libc::syscall()` covered via the `syscall()` hook; `std::fs` on musl-style static builds or inline-asm callers bypass | Rust CLIs (some tooling) | Phase 2 |
+| **Raw inline `svc #0` — Bun / `opencode`** | Full (ptrace intercepts everything — why opencode works under PRoot) | **Closed (TASK-058)** — selective `SECCOMP_RET_TRAP\|0x5646` filter inside `libvfs_preload` (`vfs_seccomp.c`), env-gated `ALW_LD_FAST_SECCOMP=1`; SIGSYS disambiguation in `sigsys_enosys_handler` (`vfs_core.c:259–279`): magic → `vfs_seccomp_dispatch` (async-signal-safe: translate path args, raw-execute via `vfs_raw_syscall6`, forge `regs[0]`; no pc adjustment — kernel 6.6.118 saves PC=SVC+4, device-measured), other SIGSYS keeps `-ENOSYS`. Split-brain proven + fixed on-device: `=1` Probe A 48/48 + Probe B `opencode --version` RC=0 without `lib_proot.so`; `=0` reproduces `PlatformError: AlreadyExists` (TASK-055 addendum §3) | Tablet-side `opencode` agent (the dependency that forces PRoot fallback today); any Bun-compiled CLI | **Done (TASK-058)** — trap set = 20-nr path/result set (§10 Phase 2); router auto-enable for the Bun class (`vfs_exec_syscall.c:68–76` basename gate) + `static_proot` kill-switch retirement is the remaining product follow-up |
+| Raw inline `svc #0` — Go runtime | Full | **Partial** — `syscall()` users covered (`vfs_exec_syscall.c:715`); Go's own runtime asm syscalls (e.g. `getdents64`, some `futex`/`rt_sig*` paths) bypass PLT hooks | Go CLIs that stat/enumerate guest paths may see host views | TASK-058 trap set available (`ALW_LD_FAST_SECCOMP=1`); `getdents64`/futex additions + per-app audit remain (§10 Phase 2) |
+| Raw inline `svc #0` — Rust (`libc::syscall`, `std` fs ops) | Full | **Partial** — `libc::syscall()` covered via the `syscall()` hook; `std::fs` on musl-style static builds or inline-asm callers bypass | Rust CLIs (some tooling) | TASK-058 trap set available (`ALW_LD_FAST_SECCOMP=1`); extend trap set per observed callers |
 | glibc `libresolv` stub resolver | Full | **Bypassed by inline svc** — `vfs_net_dns.c:96–111,225–239` | Chromium/Electron DNS (AsyncDns workaround in place, `RiceShimGenerator.kt:512–525`) | Phase 2 or keep workaround |
 | `ALW_EXEC_TRACE` routing audit | N/A | **Covered (diagnostic)** — `vfs_exec_syscall.c:84–112` (logs every `route_exec` decision to guest `/tmp/alw_exec_trace.log`) | On-device routing proofs (TASK-055 addendum §1 trace) | — |
 
@@ -312,32 +312,51 @@ Close the hookable gaps identified in §4–§7 (all PLT-level, no seccomp neede
 
 ### Phase 2 — selective `SECCOMP_RET_TRAP` → SIGSYS for inline `svc` / opencode
 
+**Done (TASK-058, 2026-12-09)** — `vfs_seccomp.c` + `vfs_core.c` disambiguation; env-gated
+`ALW_LD_FAST_SECCOMP=1`; on-device verified (Probe A 48/48 raw-svc, Probe B `opencode
+--version` RC=0 without `lib_proot.so`). Evidence:
+`docs/tasks/TASK-058/evidence/task-058-phase2-seccomp-trap-2026-12-09.md`.
+
 Borrow chroot-ng's technique **inside `libvfs_preload`** (no chroot-ng adoption), per the
 TASK-055 hybrid note (`opencode-native-ldfast-probe-2026-12-08.md` §0, §4):
 
-1. Install a seccomp filter (`RET_TRAP`) covering the raw-syscall set — Addendum A makes the
-   path-arg trap set explicit (arm64 nr): `openat`(56), `mkdirat`(34), `statx`(291),
-   `getdents64`(61), `openat2`(437 — **not even PRoot-intercepted**, §12.3), `renameat2`(276),
-   `statfs`(43), `utimensat`(88), xattr family (nr 5–16), `inotify_add_watch`(27); chroot-ng's
-   `unistd_check` table is the ready reference — **only for the Bun class**, router-gated at exec
-   time (the `opencode`/`bun`/`bunx` basename check already exists at `vfs_exec_syscall.c:73`;
-   env opt-in as second gate).
-2. Extend the existing SIGSYS handler (`vfs_core.c:245–278`) from "return -ENOSYS" to
-   "translate the path argument through the mount table, rewrite registers, resume" — the
-   `-ENOSYS` behavior stays as the default for untrapped/blocked syscalls. Note (§12.4): path
-   translation is only one of three SIGSYS-handler modes — uid-family syscalls (`getuid` class)
-   need **result-register forging**, and `set*`/EPERM-override families need **success
-   forging**.
+1. ~~Install a seccomp filter (`RET_TRAP`) covering the raw-syscall set~~ **Done** —
+   runtime-generated BPF (`vfs_seccomp.c:188–312`): arch check → `dl_iterate_phdr` IP-range
+   ALLOW bypass (preload/libc/ld/lib_ld_fast PT_LOAD ranges — zero PLT-path overhead, no
+   self-trap) → 20-nr trap set → `SECCOMP_RET_TRAP | 0x5646` (`VFS_TRAP_MAGIC`) → else
+   ALLOW. Implemented trap set: `openat`(56), `openat2`(437), `newfstatat`(79), `statx`(291),
+   `faccessat`(48), `faccessat2`(439→48 remap), `mkdirat`(34), `unlinkat`(35), `renameat`(38),
+   `renameat2`(276), `linkat`(37), `symlinkat`(36), `fchmodat`(53), `fchownat`(54),
+   `utimensat`(88), `statfs`(43), `chdir`(49), `truncate`(45), `getcwd`(17), `readlinkat`(78).
+   Deliberate deviations from the planned list: `getdents64`/xattr/`inotify_add_watch` omitted
+   (dirent names are basenames — nothing to translate; xattr/inotify have PLT hooks and no
+   observed raw callers — add on demand). Router auto-enable for the Bun class
+   (`vfs_exec_syscall.c:68–76` basename check) remains the product follow-up; env opt-in is
+   the second gate as planned.
+2. ~~Extend the existing SIGSYS handler~~ **Done** — `sigsys_enosys_handler`
+   (`vfs_core.c:259–279`): `si_code == SYS_SECCOMP && si_errno == VFS_TRAP_MAGIC` →
+   `vfs_seccomp_dispatch`; any other SIGSYS keeps `regs[0] = -ENOSYS`. All three handler
+   modes implemented: path translation (Mode 1), result-register forging (`getcwd`/
+   `readlinkat` reverse — Mode 2), EPERM→0 success forging (`fchmodat`/`fchownat` fake_id0
+   parity — Mode 3). Device-measured resume contract: **saved PC = SVC+4, no pc adjustment**
+   (kernel 6.6.118; the classic `pc += 4` skip corrupts control flow — evidence §4.1).
+   `symlinkat` translates linkpath only (target verbatim — PLT parity).
 3. Install per-Bun-child, not globally: seccomp filters are inherited across fork/exec, so the
-   trap must attach at the Bun process (and its children) only; overhead stays on trapped syscalls.
+   trap must attach at the Bun process (and its children) only; overhead stays on trapped
+   syscalls. **Status:** install happens in the preload constructor (per-process, inherited
+   down the tree — correct for the Bun class which spawns children from the trapped process);
+   env gate keeps it opt-in per session until the router flip.
 4. Retire the `static_proot` forced fallback for the Bun class (`vfs_exec_syscall.c:68–76,
    467–517`) once native execution is proven; keep the branch as a kill-switch
-   (`ALW_BUN_NATIVE=0` style) until on-device parity.
+   (`ALW_BUN_NATIVE=0` style) until on-device parity. **Status:** native parity proven
+   (TASK-058 Probe B); router flip + kill-switch rename is the remaining product follow-up.
 
-**Exit criteria:** `opencode --version` + `opencode serve` native (loader-direct, no `lib_proot.so`
-child) RC=0 with zero `EEXIST` split-brain traces; `ALW_EXEC_TRACE` shows `branch=loader`/`direct`
-for the Bun class; glibc-resolver bypass either trapped or documented as AsyncDns-permanent;
-re-test chroot-ng only after an upstream `ul_exec` fix (separate track).
+**Exit criteria (status):** `opencode --version` native (loader-direct, no `lib_proot.so`
+child) RC=0 with zero `EEXIST` split-brain traces — **met (TASK-058, Probe B)**;
+`opencode serve` long-running parity — remaining follow-up; `ALW_EXEC_TRACE` shows
+`branch=loader`/`direct` for the Bun class — pending the router flip (item 4); glibc-resolver
+bypass either trapped or documented as AsyncDns-permanent (AsyncDns workaround in place,
+§8); re-test chroot-ng only after an upstream `ul_exec` fix (separate track).
 
 ### Phase 3 — FEX x86_64 on LD_FAST
 
@@ -368,6 +387,9 @@ profiles, the Bun/native-fallback kill switch, and x86_64 until Phase 3 ships. R
 - `docs/tasks/TASK-055/evidence/spike-log.md` — chroot-ng feasibility spike (verdict NO-GO).
 - `docs/tasks/TASK-055/evidence/opencode-native-ldfast-probe-2026-12-08.md` — split-brain
   mechanism proof + hybrid SIGSYS follow-up note.
+- `docs/tasks/TASK-058/evidence/task-058-phase2-seccomp-trap-2026-12-09.md` — Phase 2
+  implementation: host mechanism test, device PC-semantics discovery (saved PC = SVC+4),
+  Probe A/B A/B results, parity findings.
 - `docs/tasks/TASK-041/` — LD_FAST origin (benchmarks, PTY, exec router).
 - `docs/tasks/TASK-043/` — memfd/`F_GET_SEALS` Firefox root cause.
 - `docs/tasks/TASK-048/` — termux-va bridge + global LD_PRELOAD shim.
@@ -459,18 +481,20 @@ Full 86/67/35/5/16-entry listings, the arm64 map, and all extraction artifacts:
 
 ### 12.4 New rows — decoded-audit additions (with explicit priorities)
 
-Priority legend: **P1** = Phase 1 PLT hook; **P2** = Phase 2 SIGSYS trap (raw-inline-svc class);
+Priority legend: **P1** = Phase 1 PLT hook; **P2** = Phase 2 SIGSYS trap (raw-inline-svc
+class) — **P2 trap set landed 2026-12-09 (TASK-058, `vfs_seccomp.c`, env-gated
+`ALW_LD_FAST_SECCOMP=1`)**; rows below note which P2 items are now covered;
 **none** = parity confirmed / no action; **non-goal** = document, no code.
 
 | # | Syscall(s) | PRoot (decoded) | LD_FAST status (source) | Real-world impact | Priority |
 |---|---|---|---|---|---|
 | 1 | `*xattr` family — `getxattr`/`lgetxattr`/`listxattr`/`llistxattr`/`setxattr`/`lsetxattr`/`removexattr`/`lremovexattr` (arm64 nr 5–16 path variants) | Full — all 8 in `proot_sysnums` + `enter.c` path translation; `fake_id0` adds `setxattr`/`lsetxattr`/`fsetxattr` EPERM→0. `f*` variants excluded from `proot_sysnums` by design (fd-based — no path arg) | **Covered** — same 8 hooks: `vfs_fs_stat.c:913` (listxattr), `:919` (llistxattr), `:925` (getxattr), `:931` (lgetxattr), `:937` (setxattr), `:943` (lsetxattr), `:949` (removexattr), `:955` (lremovexattr); no `f*` hooks — consistent with PRoot's design | pacman/bsdtar xattr preservation; SELinux strips most namespaces on Android anyway | **none** (parity). Optional P1 `fsetxattr` EPERM-override only if an xattr-setting workflow appears |
 | 2 | `inotify_add_watch` (arm64 nr 27) | Full — `proot_sysnums` + `enter.c` path translation incl. `IN_DONT_FOLLOW` handling | **Covered** (TASK-057) — `vfs_fs_stat.c:1169–1184`: `IN_DONT_FOLLOW` → `translate_path`, else `translate_path_follow` (openat O_NOFOLLOW parity); `inotify_init`/`inotify_init1`/`inotify_rm_watch` need no translation (fd-based) | Node.js/Bun `fs.watch`, file managers, config reloaders: guest-absolute path → `ENOENT` on host or wrong watch target | **none** (closed 2026-12-09) — on-device: app-domain seccomp does **not** block nr 27; watch on guest path fired on the translated file (probe T2a–T2c) |
-| 3 | `openat2` (generic nr 437) | **Missing** (see §12.3) — guest callers see host paths even under PRoot | Covered PLT — `vfs_fs_stat.c:352–377` + `syscall()` variant `vfs_exec_syscall.c:740–749` | Rust `std`/`libc` `openat2` users; Bun-class raw `svc` bypass | **P2** trap (nr 437) in the Bun-class set; verify kernel acceptance of 437 on-device first |
-| 4 | `renameat2` (arm64 nr 276) | Full — `proot_sysnums` + `enter.c` (2 dirfd paths) | Covered — `vfs_fs_stat.c:1268–1299` + `libalw_vfs.c:606` (FUSE path) | Atomic-rename workflows (pacman, editors) | **none** (PLT parity); nr 276 added to the P2 trap set for raw callers |
-| 5 | `faccessat2` | In `proot_sysnums` + `enter.c`, but arm64 does not map nr 439 → unmapped under PRoot on aarch64; Android seccomp blocks 439 (SIGSYS; TASK-023 patch suppresses under PRoot) | Covered — hook + **439→48 remap keeping `AT_EACCESS`** (`vfs_exec_syscall.c:766–781`; comment: "aarch64 has no faccessat2 syscall (439); Android seccomp blocks it") | gfxtest-class `faccessat` pre-checks (TASK-054 round 3) | **none** — LD_FAST remap is strictly better than PRoot's unmapped path; raw callers hitting 439 get `SIGSYS`→ENOSYS (honest failure; Android blocks regardless) |
-| 6 | `statfs`/`statfs64` (arm64 nr 43) | Full — `proot_sysnums` + `enter.c` SYSARG_1 | Covered — `vfs_fs_stat.c:717–788` (`statfs_translated`), `:782`/`:786`, statvfs conversion `:755–780` | `df -h`, fastfetch, pacman space checks (TASK-042 erofs fix) | **none** (PLT parity); nr 43 in the P2 trap set for raw callers |
-| 7 | `utimensat` (arm64 nr 88) | Full — `proot_sysnums` (`utimensat` + `utimensat_time64`; time64 correctly unmapped on arm64) + `enter.c` dirfd case | Covered — `vfs_fs_stat.c:903–911` | `touch`, tar extract, package mtimes | **none** (PLT parity); nr 88 in the P2 trap set for raw callers |
+| 3 | `openat2` (generic nr 437) | **Missing** (see §12.3) — guest callers see host paths even under PRoot | Covered PLT — `vfs_fs_stat.c:352–377` + `syscall()` variant `vfs_exec_syscall.c:740–749`; **raw callers: TASK-058 trap** (`vfs_seccomp.c` — `open_how.flags` O_NOFOLLOW parity, `how` struct unmutated) | Rust `std`/`libc` `openat2` users; Bun-class raw `svc` bypass | **Done (TASK-058)** — nr 437 in the trap set; kernel acceptance verified on-device (Probe A T2a) |
+| 4 | `renameat2` (arm64 nr 276) | Full — `proot_sysnums` + `enter.c` (2 dirfd paths) | Covered — `vfs_fs_stat.c:1268–1299` + `libalw_vfs.c:606` (FUSE path); **raw callers: TASK-058 trap** (both paths + flags) | Atomic-rename workflows (pacman, editors) | **none** (PLT parity); nr 276 in the TASK-058 trap set for raw callers (verified on-device) |
+| 5 | `faccessat2` | In `proot_sysnums` + `enter.c`, but arm64 does not map nr 439 → unmapped under PRoot on aarch64; Android seccomp blocks 439 (SIGSYS; TASK-023 patch suppresses under PRoot) | Covered — hook + **439→48 remap keeping `AT_EACCESS`** (`vfs_exec_syscall.c:766–781`; comment: "aarch64 has no faccessat2 syscall (439); Android seccomp blocks it"); **raw callers: TASK-058 trap applies the same 439→48 remap** | gfxtest-class `faccessat` pre-checks (TASK-054 round 3) | **none** — LD_FAST remap is strictly better than PRoot's unmapped path; raw 439 callers were SIGSYS→ENOSYS before TASK-058, now translated+remapped in the trap handler (Probe A T11a) |
+| 6 | `statfs`/`statfs64` (arm64 nr 43) | Full — `proot_sysnums` + `enter.c` SYSARG_1 | Covered — `vfs_fs_stat.c:717–788` (`statfs_translated`), `:782`/`:786`, statvfs conversion `:755–780`; **raw callers: TASK-058 trap** | `df -h`, fastfetch, pacman space checks (TASK-042 erofs fix) | **none** (PLT parity); nr 43 in the TASK-058 trap set for raw callers (verified on-device) |
+| 7 | `utimensat` (arm64 nr 88) | Full — `proot_sysnums` (`utimensat` + `utimensat_time64`; time64 correctly unmapped on arm64) + `enter.c` dirfd case | Covered — `vfs_fs_stat.c:903–911`; **raw callers: TASK-058 trap** (AT_SYMLINK_NOFOLLOW parity) | `touch`, tar extract, package mtimes | **none** (PLT parity); nr 88 in the TASK-058 trap set for raw callers (verified on-device) |
 | 8 | legacy `utime`/`utimes`/`futimesat` | Full — all three in `proot_sysnums` + `enter.c` cases; **but arm64 maps no host nr to them** (the generic table has no such syscalls — they are x86/legacy-arch numbers, relevant to `-q` x86_64 guests) | Missing — no hooks; **harmless on aarch64**: glibc converts `utime`/`utimes` to `utimensat` (hooked) before the syscall layer | Old prebuilt binaries on emulated x86_64 guests only | **non-goal on aarch64**; revisit under Phase 3 (FEX) if x86_64 guests need it |
 | 9 | `creat` | Full — `proot_sysnums` + `enter.c` case (open-flags → SYMLINK-type handling) | Missing — no hook; glibc ≥ 2.26 implements `creat()` via `openat` (hooked) → only binaries importing `creat` directly are affected | Old prebuilt binaries calling `creat(2)` directly | **P1** thin hook (low value, cheap) or document |
 | 10 | `name_to_handle_at` | Full — `proot_sysnums` + `enter.c` (dirfd+flags case) | Missing — no hook | Rare: backup/handle-based APIs | **non-goal** / document; revisit if a guest app needs it |
@@ -519,7 +543,8 @@ Bun class has been observed.
 - **Legacy/moot intercepts:** `proot_sysnums` carries `acct`, `uselib`, `swapoff`/`swapon`,
   `pivot_root`, `umount`/`umount2`, `mount` — Android app-domain seccomp blocks most of these
   anyway. PRoot: SIGSYS suppressed by the TASK-023 `event.c` patch; LD_FAST: SIGSYS→ENOSYS
-  (`vfs_core.c:245–256`). **Priority: non-goal / document.**
+  (`vfs_core.c:259–279`); since TASK-058 the same handler additionally dispatches the VFS
+  `RET_TRAP` magic to `vfs_seccomp_dispatch` (env-gated). **Priority: non-goal / document.**
 - **PRoot machinery syscalls:** `brk` (exit-stop, heap fixup), `ptrace`/`wait4`/`waitpid` (vpid
   translation), `getcwd`/`chdir`/`fchdir` (exit buffer/reverse translation), `execve` (loader
   choreography) are intercepted for PRoot's own bookkeeping. LD_FAST needs no hooks: shared pid

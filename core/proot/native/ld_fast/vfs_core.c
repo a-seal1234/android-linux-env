@@ -32,8 +32,10 @@ static void alw_alt_app_spelling(const char *path, char *alt, size_t bufsz) {
     }
 }
 
-static char g_profile_root_alt[PATH_MAX];
-static char g_fakefs_root_alt[PATH_MAX];
+/* TASK-058: exported (was static) — the SIGSYS dispatcher's async-safe
+ * reverse translation needs the alternate-spelling prefixes too. */
+char g_profile_root_alt[PATH_MAX];
+char g_fakefs_root_alt[PATH_MAX];
 
 
 /* Original libc function pointers */
@@ -256,13 +258,22 @@ void resolve_syms(void) {
 
 static void sigsys_enosys_handler(int sig, siginfo_t *info, void *ctx) {
     (void)sig;
-    (void)info;
 #ifdef __aarch64__
+    /* TASK-058 Phase 2: our own RET_TRAP filter's SIGSYS carries
+     * VFS_TRAP_MAGIC in si_errno (si_code == SYS_SECCOMP) — dispatch it to
+     * the VFS translation handler. Any other SIGSYS (Android Zygote domain
+     * blocks, app-domain seccomp) keeps the historical -ENOSYS behavior. */
+    if (ctx && info && g_vfs_seccomp_active &&
+        info->si_code == SYS_SECCOMP && info->si_errno == VFS_TRAP_MAGIC) {
+        vfs_seccomp_dispatch(info, (ucontext_t *)ctx);
+        return;
+    }
     if (ctx) {
         ucontext_t *uc = (ucontext_t *)ctx;
         uc->uc_mcontext.regs[0] = (unsigned long long)(-ENOSYS);
     }
 #else
+    (void)info;
     (void)ctx;
 #endif
 }
