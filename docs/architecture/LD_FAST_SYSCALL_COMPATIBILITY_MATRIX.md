@@ -373,6 +373,14 @@ upstream `ul_exec` fix (separate track).
 
 ### Phase 3 — FEX x86_64 on LD_FAST
 
+**Spike executed (TASK-060, 2026-12-09): verdict BLOCKED-ABSENT** — no FEX/box64 overlay
+version and no x86_64 rootfs installed on the device (`files/overlays/{fex,box64}/` empty;
+no interpreter binary under `files/`); repo-side machinery (install pipeline, overlay
+store, guest paths, FEX env, Driver Store tab) fully present but the UI has no emulator
+install action wired. Preparation checklist + ready-to-run probe plan:
+`docs/tasks/TASK-060/evidence/task-060-phase3-fex-spike-2026-12-09.md`. Items 1–4 below
+remain unimplemented (implementation task follows a GO verdict).
+
 1. Add `e_machine == EM_X86_64` detection to `inspect_executable` (`vfs_exec_syscall.c:47–77`).
 2. Route x86_64 ELFs to the FEX interpreter (`/opt/overlays/fex/active/bin/FEXInterpreter`,
    overlay binds mirroring `ProotRunner.kt:254–286`) with `FEX_ROOTFS`/`FEX_THUNKHOSTPATH`/
@@ -406,6 +414,8 @@ profiles, the Bun/native-fallback kill switch, and x86_64 until Phase 3 ships. R
 - `docs/tasks/TASK-059/evidence/task-059-phase2b-router-autoenable-2026-12-09.md` — Phase 2b:
   router auto-enable + forced-fallback retirement, `opencode serve` LISTEN proof, device
   TCP-loopback blackhole finding (Tailscale netd policy routing).
+- `docs/tasks/TASK-060/evidence/task-060-phase3-fex-spike-2026-12-09.md` — Phase 3 spike:
+  FEX overlay/rootfs absence on device (BLOCKED-ABSENT), preparation checklist, probe plan.
 - `docs/tasks/TASK-041/` — LD_FAST origin (benchmarks, PTY, exec router).
 - `docs/tasks/TASK-043/` — memfd/`F_GET_SEALS` Firefox root cause.
 - `docs/tasks/TASK-048/` — termux-va bridge + global LD_PRELOAD shim.
