@@ -378,13 +378,35 @@ version and no x86_64 rootfs installed on the device (`files/overlays/{fex,box64
 no interpreter binary under `files/`); repo-side machinery (install pipeline, overlay
 store, guest paths, FEX env, Driver Store tab) fully present but the UI has no emulator
 install action wired. Preparation checklist + ready-to-run probe plan:
-`docs/tasks/TASK-060/evidence/task-060-phase3-fex-spike-2026-12-09.md`. Items 1–4 below
-remain unimplemented (implementation task follows a GO verdict).
+`docs/tasks/TASK-060/evidence/task-060-phase3-fex-spike-2026-12-09.md`.
+
+**Probe executed (TASK-061, 2026-12-09): verdict BLOCKED** — real FEX build (PPA
+`fex-emu-armv8.0` 2612, glibc aarch64 PIE, sha256 `16bb7671…16a7cfa`) staged to temp
+`files/t061/` and run loader-direct under LD_FAST (NO_PROOT throughout; original 2412
+tarball proven nonexistent upstream — URL 404, FEX publishes no binary assets; user
+re-approved the PPA substitute). **What works:** FEX binaries load + execute natively
+(`FEXServer --version` → "FEX-Emu (2612)" RC=0); the exec router classifies + routes the
+FEXServer spawn correctly (`kind=1 branch=loader` trace) once FEX's bin dir is on PATH
+(FEX spawns it via PATH lookup); client-server socket wiring works when the server lives.
+**Blockers (all FEX-side or repo-side; LD_FAST machinery exonerated — no product code
+changes):** B1 FEXServer 2612 does not stay alive under the run-as/loader harness (silent
+RC=0/255 exits; `--persistent` unreliable — 6/6 supervisor retries died, and it dies
+**without LD_PRELOAD too** → not LD_FAST) → client auto-spawn+connect races → RC=255.
+B2 executing x86_64 code → **SIGILL** in the FEX client 2/2 repro, seccomp-independent
+(trap off reproduces; trap never delivers SIGILL) → JIT/CPU-feature level on Snapdragon
+8s Gen 4 / kernel 6.6.118, needs FEX-side debugging. B3 repo names the interpreter
+`FEXInterpreter` but current FEX releases name it **`FEX`** (target built from
+`FEXInterpreter.cpp`; `EmulatorManager.kt:123` scan + `ProotRunner.kt:275` guest path would
+fail on a real install) — plus the co-located-FEXServer-on-PATH requirement. Evidence:
+`docs/tasks/TASK-061/evidence/task-061-phase3-fex-probe-2026-12-09.md`. Items 1–4 below
+remain unimplemented (implementation task follows B1/B2/B3 resolution).
 
 1. Add `e_machine == EM_X86_64` detection to `inspect_executable` (`vfs_exec_syscall.c:47–77`).
-2. Route x86_64 ELFs to the FEX interpreter (`/opt/overlays/fex/active/bin/FEXInterpreter`,
-   overlay binds mirroring `ProotRunner.kt:254–286`) with `FEX_ROOTFS`/`FEX_THUNKHOSTPATH`/
-   `FEX_THUNKGUESTPATH` env (`EnvironmentGenerator.kt:207–222`) passed through `build_env_for_exec`.
+2. Route x86_64 ELFs to the FEX interpreter (`/opt/overlays/fex/active/bin/FEX` — current
+   release name; legacy `FEXInterpreter` see TASK-061 B3, overlay binds mirroring
+   `ProotRunner.kt:254–286`) with `FEX_ROOTFS`/`FEX_THUNKHOSTPATH`/`FEX_THUNKGUESTPATH`
+   env (`EnvironmentGenerator.kt:207–222`) passed through `build_env_for_exec`; FEX 2612
+   additionally needs co-located `FEXServer` discoverable on PATH (TASK-061 §5.2).
 3. box64 parity row (optional; `BOX64_*` env already generated).
 4. `uname`/`personality`/auxv translation for x86_64 guests (§12.6): PRoot intercepts `uname`
    (exit-stop; `exit.c` utsname handling) and its `kompat` extension covers the cross-arch
@@ -416,6 +438,9 @@ profiles, the Bun/native-fallback kill switch, and x86_64 until Phase 3 ships. R
   TCP-loopback blackhole finding (Tailscale netd policy routing).
 - `docs/tasks/TASK-060/evidence/task-060-phase3-fex-spike-2026-12-09.md` — Phase 3 spike:
   FEX overlay/rootfs absence on device (BLOCKED-ABSENT), preparation checklist, probe plan.
+- `docs/tasks/TASK-061/evidence/task-061-phase3-fex-probe-2026-12-09.md` — Phase 3 probe
+  (real FEX 2612 PPA build): BLOCKED — FEXServer lifecycle + SIGILL-JIT blockers (FEX-side),
+  `FEXInterpreter`→`FEX` naming gap (repo-side); LD_FAST router/trap exonerated.
 - `docs/tasks/TASK-041/` — LD_FAST origin (benchmarks, PTY, exec router).
 - `docs/tasks/TASK-043/` — memfd/`F_GET_SEALS` Firefox root cause.
 - `docs/tasks/TASK-048/` — termux-va bridge + global LD_PRELOAD shim.
