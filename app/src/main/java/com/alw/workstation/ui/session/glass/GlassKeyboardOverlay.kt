@@ -87,12 +87,12 @@ fun GlassKeyboardOverlay(
     var reorderLocked by remember { mutableStateOf(false) }
     var collapse by remember { mutableStateOf(GlassCollapse.EXPANDED) }
     var page by remember { mutableStateOf(GlassKbPage.LETTERS) }
-    // TASK-062 v2: switchable keyboard layouts (feel-comparison A/B), persisted.
+    // TASK-062 v2: switchable keyboard layouts (feel-comparison A/B/C), persisted.
     var kbLayout by remember {
         mutableStateOf(
             runCatching {
-                GlassKbLayout.valueOf(hudPrefs.getString("kb_layout", GlassKbLayout.SPLIT_THUMB.name)!!)
-            }.getOrDefault(GlassKbLayout.SPLIT_THUMB)
+                GlassKbLayout.valueOf(hudPrefs.getString("kb_layout", GlassKbLayout.SPLIT_MIRRORED.name)!!)
+            }.getOrDefault(GlassKbLayout.SPLIT_MIRRORED)
         )
     }
     var stickyTick by remember { mutableIntStateOf(0) }
@@ -128,9 +128,11 @@ fun GlassKeyboardOverlay(
     }
 
     fun toggleKbLayout() {
-        kbLayout =
-            if (kbLayout == GlassKbLayout.SPLIT_THUMB) GlassKbLayout.CLASSIC
-            else GlassKbLayout.SPLIT_THUMB
+        kbLayout = when (kbLayout) {
+            GlassKbLayout.CLASSIC -> GlassKbLayout.SPLIT_THUMB
+            GlassKbLayout.SPLIT_THUMB -> GlassKbLayout.SPLIT_MIRRORED
+            GlassKbLayout.SPLIT_MIRRORED -> GlassKbLayout.CLASSIC
+        }
         runCatching { hudPrefs.edit().putString("kb_layout", kbLayout.name).apply() }
     }
 
@@ -172,7 +174,11 @@ fun GlassKeyboardOverlay(
                     headerAction = if (panel == GlassPanel.TRACKPAD) null else {
                         {
                             GlassToolbarChip(
-                                label = if (kbLayout == GlassKbLayout.SPLIT_THUMB) "⌨ split" else "⌨ classic",
+                                label = when (kbLayout) {
+                                    GlassKbLayout.CLASSIC -> "⌨ classic"
+                                    GlassKbLayout.SPLIT_THUMB -> "⌨ split"
+                                    GlassKbLayout.SPLIT_MIRRORED -> "⌨ mirrored"
+                                },
                                 onClick = { toggleKbLayout() }
                             )
                         }

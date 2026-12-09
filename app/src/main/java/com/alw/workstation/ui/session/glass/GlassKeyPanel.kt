@@ -38,18 +38,22 @@ import kotlinx.coroutines.delay
 internal enum class GlassKbPage { LETTERS, SYMBOLS, FKEYS }
 
 /**
- * TASK-062 v2: switchable split-keyboard layouts so both can be felt side by
- * side (toggle chip on each KB panel header, persisted in `alw_hud_prefs`
- * under `kb_layout`).
+ * TASK-062 v2: switchable split-keyboard layouts so several can be felt side
+ * by side (toggle chip cycles them, persisted in `alw_hud_prefs` under
+ * `kb_layout`).
  *
  * - [CLASSIC] — the original layout: Esc/Tab top row, five 5-column rows,
  *   modifier row (left) / arrow+space+enter bottom row (right).
- * - [SPLIT_THUMB] — "real split" ergonomic layout: classic 5-column finger
- *   rows (Esc/Tab merged into the left rows), arrow cluster row (right), and
- *   a bottom **thumb arc**: left = Super/Ctrl/Alt/Shift stickies, right =
+ * - [SPLIT_THUMB] — "real split" layout: classic 5-column finger rows
+ *   (Esc/Tab merged into the left rows), arrow cluster row (right), and a
+ *   bottom **thumb arc**: left = Super/Ctrl/Alt/Shift stickies, right =
  *   page cycle / Backspace / Space / Enter.
+ * - [SPLIT_MIRRORED] — [SPLIT_THUMB] plus **mirrored duplicates** of the
+ *   high-frequency keys on the inner (center-facing) ends of both thumb
+ *   arcs: Space and Backspace exist on BOTH halves (split-spacebar pattern),
+ *   so either thumb can type space/delete without moving the hand.
  */
-enum class GlassKbLayout { CLASSIC, SPLIT_THUMB }
+enum class GlassKbLayout { CLASSIC, SPLIT_THUMB, SPLIT_MIRRORED }
 
 /** One physical key description for the glass keyboard rows. */
 internal sealed interface GlassKeySpec {
@@ -126,7 +130,7 @@ internal fun GlassKeyPanel(
             // Push the thumb arc to the panel bottom (natural thumb rest).
             Spacer(Modifier.weight(1f))
             KeyRow(
-                keys = thumbArcRow(side, page),
+                keys = thumbArcRow(side, page, layout),
                 opacity = opacity,
                 latches = latches,
                 onCharKey = onCharKey,
@@ -253,25 +257,54 @@ private fun keyboardRowsClassic(side: GlassPanel, page: GlassKbPage): List<List<
 
 /**
  * Thumb arc per half: side fillers center the cluster, keys get the taller
- * pill styling of [KeyRow]'s thumb mode.
+ * pill styling of [KeyRow]'s thumb mode. In [GlassKbLayout.SPLIT_MIRRORED]
+ * the duplicated Space/Backspace sit on the inner (center-facing) end of each
+ * arc so both thumbs reach them without moving.
  */
-private fun thumbArcRow(side: GlassPanel, page: GlassKbPage): List<GlassKeySpec> = when (side) {
-    GlassPanel.LEFT_KEYBOARD -> listOf(
-        GlassKeySpec.Filler(0.35f),
-        GlassKeySpec.StickyKey(StickyModifiers.MOD_SUPER, "Super", 1.1f),
-        GlassKeySpec.StickyKey(StickyModifiers.MOD_CTRL, "Ctrl", 1.1f),
-        GlassKeySpec.StickyKey(StickyModifiers.MOD_ALT, "Alt", 1.1f),
-        GlassKeySpec.StickyKey(StickyModifiers.MOD_SHIFT, "Shift", 1.1f),
-        GlassKeySpec.Filler(0.35f)
-    )
-    GlassPanel.RIGHT_KEYBOARD -> listOf(
-        GlassKeySpec.Filler(0.35f),
-        GlassKeySpec.SpecialKey(GLASS_PAGE_CYCLE_SCAN, pageLabel(page), 1.05f),
-        GlassKeySpec.SpecialKey(GlassKeymap.KEY_BACKSPACE, "⌫", 1.05f),
-        GlassKeySpec.SpecialKey(GlassKeymap.KEY_SPACE, "Space", 1.6f),
-        GlassKeySpec.SpecialKey(GlassKeymap.KEY_ENTER, "⏎", 1.05f),
-        GlassKeySpec.Filler(0.35f)
-    )
+private fun thumbArcRow(
+    side: GlassPanel,
+    page: GlassKbPage,
+    layout: GlassKbLayout
+): List<GlassKeySpec> = when (side) {
+    GlassPanel.LEFT_KEYBOARD -> when (layout) {
+        GlassKbLayout.CLASSIC -> emptyList() // classic renders its own rows
+        GlassKbLayout.SPLIT_THUMB -> listOf(
+            GlassKeySpec.Filler(0.35f),
+            GlassKeySpec.StickyKey(StickyModifiers.MOD_SUPER, "Super", 1.1f),
+            GlassKeySpec.StickyKey(StickyModifiers.MOD_CTRL, "Ctrl", 1.1f),
+            GlassKeySpec.StickyKey(StickyModifiers.MOD_ALT, "Alt", 1.1f),
+            GlassKeySpec.StickyKey(StickyModifiers.MOD_SHIFT, "Shift", 1.1f),
+            GlassKeySpec.Filler(0.35f)
+        )
+        GlassKbLayout.SPLIT_MIRRORED -> listOf(
+            GlassKeySpec.StickyKey(StickyModifiers.MOD_SUPER, "Super", 1f),
+            GlassKeySpec.StickyKey(StickyModifiers.MOD_CTRL, "Ctrl", 1f),
+            GlassKeySpec.StickyKey(StickyModifiers.MOD_ALT, "Alt", 1f),
+            GlassKeySpec.StickyKey(StickyModifiers.MOD_SHIFT, "Shift", 1f),
+            // Duplicates on the inner (center-facing) end:
+            GlassKeySpec.SpecialKey(GlassKeymap.KEY_SPACE, "Space", 1.3f),
+            GlassKeySpec.SpecialKey(GlassKeymap.KEY_BACKSPACE, "⌫", 1.1f)
+        )
+    }
+    GlassPanel.RIGHT_KEYBOARD -> when (layout) {
+        GlassKbLayout.CLASSIC -> emptyList()
+        GlassKbLayout.SPLIT_THUMB -> listOf(
+            GlassKeySpec.Filler(0.35f),
+            GlassKeySpec.SpecialKey(GLASS_PAGE_CYCLE_SCAN, pageLabel(page), 1.05f),
+            GlassKeySpec.SpecialKey(GlassKeymap.KEY_BACKSPACE, "⌫", 1.05f),
+            GlassKeySpec.SpecialKey(GlassKeymap.KEY_SPACE, "Space", 1.6f),
+            GlassKeySpec.SpecialKey(GlassKeymap.KEY_ENTER, "⏎", 1.05f),
+            GlassKeySpec.Filler(0.35f)
+        )
+        GlassKbLayout.SPLIT_MIRRORED -> listOf(
+            // Duplicates on the inner (center-facing) end:
+            GlassKeySpec.SpecialKey(GlassKeymap.KEY_BACKSPACE, "⌫", 1.1f),
+            GlassKeySpec.SpecialKey(GlassKeymap.KEY_SPACE, "Space", 1.3f),
+            GlassKeySpec.SpecialKey(GLASS_PAGE_CYCLE_SCAN, pageLabel(page), 1.05f),
+            GlassKeySpec.SpecialKey(GlassKeymap.KEY_ENTER, "⏎", 1.05f),
+            GlassKeySpec.Filler(1.5f) // pushes the cluster toward the inner end
+        )
+    }
     GlassPanel.TRACKPAD -> emptyList() // thumb arc only exists on the KB halves
 }
 
