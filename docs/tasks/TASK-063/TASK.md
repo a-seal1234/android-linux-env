@@ -11,7 +11,7 @@
 `TASKS.md`, `docs/tasks/TASK-063/**`
 **Risk:** Low–Medium (SOURCE_MOUSE path only; touch/stylus/trackpad paths untouched)
 **Priority:** **P1** (desktop-parity blocker for physical mouse usage)
-**Status:** **Done** (2026-12-09 — fix + unit tests + device verification complete; physical-mouse click confirmation user-performed, steps recorded in evidence §5.5)
+**Status:** **Done** (2026-12-09 — fix + unit tests + device verification complete; physical-mouse click confirmation **user-confirmed PASS** — no warp, evidence §5.5)
 **Depends on:** TASK-041 SUBTASK-2 (hover/click scale parity — prior fix, kept intact)
 
 ---
@@ -149,7 +149,7 @@ must move first, then tap — mirroring real-mouse usage (hover always precedes 
 | AC-03 gate `./gradlew test assembleDebug` | **PASS** — BUILD SUCCESSFUL, 132 tests, 0 failures (stop rule respected) | evidence §3 |
 | AC-04 device install + LD_FAST session + `opencode --version` no lib_proot | **PASS** — v2.1.4 RC=0, trace `kind=1 branch=loader`, `lib_proot=0` ×17 pids (pre-existing rootfs `.so` deployment gap found + closed, evidence §4.1) | evidence §4 |
 | AC-05 injected click-no-warp on device | **PASS** — taps at coords differing from the live cursor position never move it (clean build, `hyprctl cursorpos`); P9 unblocked | evidence §5 |
-| Physical-mouse confirmation | **PENDING — user-performed** (exact steps in evidence §5.5) | evidence §5.5 |
+| Physical-mouse confirmation | **PASS — user-confirmed** (2026-12-09, Thai: "เช็กให้แล้ว ใช้งานได้ละ"; mice connected: Xiaomi Focus Pen Pro Mouse + Xiaomi Mouse; no warp on click) | evidence §5.5 |
 
 **Finding (out of scope, follow-up recommended):** pointer scale-accuracy chain — profile
 `scaleFactor=1.75` (app divisor) vs guest Hyprland actual scale `1.6` (user dotfile wins over

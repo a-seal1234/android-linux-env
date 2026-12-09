@@ -155,13 +155,21 @@ guest-side activity; irrelevant — P1→P3 is the controlled sequence.
 covered by unit tests; the injected `buttonState=0` path fires via the existing
 `ACTION_DOWN && buttonState == 0` branch) without repositioning the pointer.
 
-### 5.5 Physical-mouse confirmation — **USER-PERFORMED (pending)**
+### 5.5 Physical-mouse confirmation — **USER-CONFIRMED (2026-12-09): PASS**
 
-No physical mouse is attached to the harness. Exact steps for the user:
+Physical mice connected to the tablet during verification (`dumpsys input`:
+**Device 23: Xiaomi Focus Pen Pro Mouse** — KEYBOARD|MOUSE, **Device 9: Xiaomi Mouse** —
+MOUSE). User tested the live session with the physical mouse and confirmed:
+**no warp on click — works** ("เช็กให้แล้ว ใช้งานได้ละ" — Thai, 2026-12-09).
 
+Supporting final re-check on the same live session (clean build, injection):
+cursor held at (314,217) across `input mouse tap 2800 2000` and `tap 400 300`
+(click coords differing from the cursor position — no repositioning).
+
+Steps covered by the user check (original plan):
 1. Connect the physical mouse to the Xiaomi Pad 8; start the workstation session.
 2. Move the mouse around — cursor follows smoothly (unchanged behavior).
-3. **Click (left button) anywhere** — the cursor must **stay exactly where it is**; no jump/teleport.
+3. **Click (left button) anywhere** — the cursor must **stay exactly where it is**; no jump/teleport. ✓ confirmed
 4. Click-drag (hold + move) — cursor tracks the mouse while the button is held.
 5. Right-click / wheel (if available) — no warp; context menu / scroll work.
 6. Optional regression: finger touch + stylus + glass trackpad behave as before.
