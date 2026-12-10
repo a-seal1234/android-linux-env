@@ -141,10 +141,17 @@ class StickyModifiers {
     /**
      * Press a character through [GlassKeymap] (shift-aware). Returns an empty
      * list for unmapped characters.
+     *
+     * TASK-066: a letter tap types **lower case** unless Shift is actually
+     * held (latched or locked) — the panel passes the upper-case glyph as the
+     * visual key label, so the case decision lives here, not in the layout.
+     * Non-letter shifted characters (`!`, `@`, `#`, …) still wrap a temporary
+     * Shift stroke when Shift is not held.
      */
     fun pressChar(ch: Char): List<GlassKeyEvent> {
         val def = GlassKeymap.keyFor(ch) ?: return emptyList()
-        return if (def.requiresShift) pressShiftedKey(def.scanCode) else pressKey(def.scanCode)
+        val shifted = if (ch.isLetter() && !isHeld(MOD_SHIFT)) false else def.requiresShift
+        return if (shifted) pressShiftedKey(def.scanCode) else pressKey(def.scanCode)
     }
 
     /**

@@ -106,16 +106,50 @@ class StickyModifiersTest {
     }
 
     @Test
-    fun shiftedCharWithoutShiftHeldWrapsTemporaryShiftChord() {
-        val events = sticky.pressChar('A')
+    fun shiftedSymbolWithoutShiftHeldWrapsTemporaryShiftChord() {
+        // Non-letter shifted chars ('!' etc.) still wrap a temporary Shift.
+        val events = sticky.pressChar('!')
         assertEquals(
             listOf(
                 GlassKeyEvent(StickyModifiers.MOD_SHIFT, true, StickyModifiers.META_SHIFT),
-                GlassKeyEvent(30, true, StickyModifiers.META_SHIFT),
-                GlassKeyEvent(30, false, StickyModifiers.META_SHIFT),
+                GlassKeyEvent(2, true, StickyModifiers.META_SHIFT),
+                GlassKeyEvent(2, false, StickyModifiers.META_SHIFT),
                 GlassKeyEvent(StickyModifiers.MOD_SHIFT, false, 0)
             ),
             events
+        )
+    }
+
+    @Test
+    fun letterTapWithoutShiftTypesLowercase() {
+        // TASK-066 regression: the panel passes the upper-case glyph as the
+        // visual label, but a plain tap must type lower case (no Shift stroke).
+        val events = sticky.pressChar('Q')
+        assertEquals(
+            listOf(
+                GlassKeyEvent(16, true, 0),
+                GlassKeyEvent(16, false, 0)
+            ),
+            events
+        )
+        assertTrue("no Shift event on a plain letter tap", events.none { it.scanCode == StickyModifiers.MOD_SHIFT })
+    }
+
+    @Test
+    fun lockedShiftLettersStayUppercase() {
+        sticky.tapModifier(StickyModifiers.MOD_SHIFT) // → PENDING
+        sticky.tapModifier(StickyModifiers.MOD_SHIFT) // → LOCKED
+        val events = sticky.pressChar('z')
+        assertEquals(
+            listOf(
+                GlassKeyEvent(44, true, StickyModifiers.META_SHIFT),
+                GlassKeyEvent(44, false, StickyModifiers.META_SHIFT)
+            ),
+            events
+        )
+        assertEquals(
+            StickyModifiers.Latch.LOCKED,
+            sticky.latchState(StickyModifiers.MOD_SHIFT)
         )
     }
 
@@ -162,21 +196,6 @@ class StickyModifiersTest {
                 GlassKeyEvent(46, false, StickyModifiers.META_CTRL or StickyModifiers.META_SHIFT),
                 GlassKeyEvent(StickyModifiers.MOD_SHIFT, false, 0),
                 GlassKeyEvent(StickyModifiers.MOD_CTRL, false, 0)
-            ),
-            events
-        )
-    }
-
-    @Test
-    fun plainUppercaseTypingStillWrapsShift() {
-        // No modifiers latched: 'C' still produces uppercase via the wrap.
-        val events = sticky.pressChar('C')
-        assertEquals(
-            listOf(
-                GlassKeyEvent(StickyModifiers.MOD_SHIFT, true, StickyModifiers.META_SHIFT),
-                GlassKeyEvent(46, true, StickyModifiers.META_SHIFT),
-                GlassKeyEvent(46, false, StickyModifiers.META_SHIFT),
-                GlassKeyEvent(StickyModifiers.MOD_SHIFT, false, 0)
             ),
             events
         )

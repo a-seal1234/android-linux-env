@@ -547,14 +547,24 @@ private fun KeyRow(
             key(index) {
                 when (spec) {
                     is GlassKeySpec.Filler -> Spacer(Modifier.weight(spec.weight))
-                    is GlassKeySpec.CharKey -> GlassKeyButton(
-                        label = spec.label,
-                        modifier = Modifier.weight(spec.weight),
-                        opacity = opacity,
-                        height = keyHeight,
-                        corner = keyCorner,
-                        onPress = { onCharKey(spec.ch) }
-                    )
+                    is GlassKeySpec.CharKey -> {
+                        // TASK-066: letter caps follow the Shift latch state so the
+                        // keyboard visibly matches what typing produces.
+                        val shiftHeld = latches[StickyModifiers.MOD_SHIFT]
+                            ?.let { it != StickyModifiers.Latch.RELEASED } == true
+                        GlassKeyButton(
+                            label = if (spec.ch.isLetter()) {
+                                (if (shiftHeld) spec.ch.uppercaseChar() else spec.ch.lowercaseChar()).toString()
+                            } else {
+                                spec.label
+                            },
+                            modifier = Modifier.weight(spec.weight),
+                            opacity = opacity,
+                            height = keyHeight,
+                            corner = keyCorner,
+                            onPress = { onCharKey(spec.ch) }
+                        )
+                    }
                     is GlassKeySpec.SpecialKey -> GlassKeyButton(
                         label = spec.label,
                         modifier = Modifier.weight(spec.weight),
