@@ -20,7 +20,8 @@ data class AudioStatus(
     val channels: Int,
     val socketPath: String?,
     val latencyMs: Float,
-    val underrunCount: Int = 0
+    val underrunCount: Int = 0,
+    val starvedFrames: Long = 0
 )
 
 /**
@@ -63,6 +64,7 @@ class AudioBridgeManager {
     private external fun nativeIsAudioNullSink(): Boolean
     private external fun nativeGetAudioLatencyMs(): Float
     private external fun nativeGetAudioUnderruns(): Int
+    private external fun nativeGetAudioStarvedFrames(): Long
     private external fun nativeSetAudioVolume(volume: Float)
 
     /**
@@ -160,6 +162,11 @@ class AudioBridgeManager {
         } else {
             0
         }
+        val starved = if (isNativeLoaded && runningNow) {
+            nativeGetAudioStarvedFrames()
+        } else {
+            0L
+        }
 
         return AudioStatus(
             isRunning = runningNow,
@@ -168,7 +175,8 @@ class AudioBridgeManager {
             channels = activeChannels,
             socketPath = activeSocketFile?.absolutePath,
             latencyMs = latency,
-            underrunCount = underruns
+            underrunCount = underruns,
+            starvedFrames = starved
         )
     }
 

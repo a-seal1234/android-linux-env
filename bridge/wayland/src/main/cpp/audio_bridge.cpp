@@ -1,4 +1,5 @@
 #include "audio_bridge.h"
+#include "audio_ring_buffer.h"
 
 #include <jni.h>
 #include <android/log.h>
@@ -11,10 +12,12 @@
 #include <poll.h>
 #include <arpa/inet.h>
 #include <pthread.h>
-
+#include <chrono>
+#include <cmath>
 #include <cstring>
 #include <algorithm>
 #include <map>
+#include <vector>
 
 #define TAG "ALW::AudioBridgeNative"
 #define LOGI(...) __android_log_print(ANDROID_LOG_INFO, TAG, __VA_ARGS__)
@@ -88,12 +91,6 @@ constexpr uint8_t PA_SAMPLE_S16LE = 3;
 constexpr uint8_t PA_SAMPLE_FLOAT32LE = 5;
 constexpr uint8_t PA_SAMPLE_S32LE = 7;
 constexpr uint8_t PA_ENCODING_PCM = 1;
-
-struct StreamFormat {
-    uint8_t sampleFormat{PA_SAMPLE_S16LE};
-    uint8_t channels{2};
-    uint32_t sampleRate{48000};
-};
 
 class PaTagStructReader {
 public:
@@ -318,7 +315,107 @@ void sendRawPacket(int clientFd, uint32_t channel, const std::vector<uint8_t>& b
     }
 }
 
-void writeSinkInfo(PaTagStructWriter& reply, int sampleRate, int channels) {
+// The sink is fixed at 48 kHz S16 stereo; every client stream is converted to
+// this format before it enters the ring. Keeping the ring and AAudio in one
+// format makes the latency indices exact (4 bytes/frame).
+constexpr size_t kOutputFrameBytes = 4; // S16LE stereo
+
+size_t sampleBytesPerSample(uint8_t format) {
+    switch (format) {
+        case PA_SAMPLE_U8: return 1;
+        case PA_SAMPLE_S16LE: return 2;
+        case PA_SAMPLE_S32LE:
+        case PA_SAMPLE_FLOAT32LE: return 4;
+        default: return 2;
+    }
+}
+
+int16_t sampleToS16(const uint8_t* p, uint8_t format) {
+    switch (format) {
+        case PA_SAMPLE_U8: {
+            uint8_t v = p[0];
+            return static_cast<int16_t>((static_cast<int>(v) - 128) << 8);
+        }
+        case PA_SAMPLE_S16LE: {
+            int16_t v = 0;
+            std::memcpy(&v, p, sizeof(v));
+            return v;
+        }
+        case PA_SAMPLE_S32LE: {
+            int32_t v = 0;
+            std::memcpy(&v, p, sizeof(v));
+            return static_cast<int16_t>(v >> 16);
+        }
+        case PA_SAMPLE_FLOAT32LE: {
+            float v = 0.0f;
+            std::memcpy(&v, p, sizeof(v));
+            v = std::clamp(v, -1.0f, 1.0f);
+            return static_cast<int16_t>(v * 32767.0f);
+        }
+        default: {
+            int16_t v = 0;
+            std::memcpy(&v, p, sizeof(v));
+            return v;
+        }
+    }
+}
+
+// Convert [srcFrameOffset, srcFrameOffset + outFrames) of srcFrames into
+// output-format frames (S16LE stereo 48k), linear-interpolating on rate
+// changes. The 48k/stereo path is a direct copy (ratio == 1, frac == 0).
+void convertPcmToOutput(const uint8_t* src, size_t srcBytes, const StreamFormat& fmt,
+                        int16_t* dst, size_t outFrames, double srcFrameOffset) {
+    const size_t bytesPerSample = sampleBytesPerSample(fmt.sampleFormat);
+    const size_t inFrameBytes = bytesPerSample * fmt.channels;
+    if (inFrameBytes == 0) return;
+    const size_t inFramesTotal = srcBytes / inFrameBytes;
+    if (inFramesTotal == 0) return;
+
+    const double ratio = static_cast<double>(fmt.sampleRate) / 48000.0;
+    if (ratio <= 0.0) return;
+
+    auto readAt = [&](size_t frame, size_t channel) -> int16_t {
+        if (frame >= inFramesTotal) frame = inFramesTotal - 1;
+        if (channel >= fmt.channels) channel = 0;
+        return sampleToS16(src + frame * inFrameBytes + channel * bytesPerSample,
+                           fmt.sampleFormat);
+    };
+
+    for (size_t i = 0; i < outFrames; ++i) {
+        const double srcPos = (static_cast<double>(srcFrameOffset) + static_cast<double>(i)) * ratio;
+        size_t idx0 = static_cast<size_t>(srcPos);
+        if (idx0 >= inFramesTotal) idx0 = inFramesTotal - 1;
+        const size_t idx1 = std::min(idx0 + 1, inFramesTotal - 1);
+        const double frac = srcPos - static_cast<double>(idx0);
+
+        const int16_t l0 = readAt(idx0, 0);
+        const int16_t r0 = fmt.channels > 1 ? readAt(idx0, 1) : l0;
+        const int16_t l1 = readAt(idx1, 0);
+        const int16_t r1 = fmt.channels > 1 ? readAt(idx1, 1) : l1;
+
+        const auto mix = [frac](int16_t a, int16_t b) -> int16_t {
+            if (frac == 0.0) return a;
+            const double v = static_cast<double>(a) + (static_cast<double>(b) - static_cast<double>(a)) * frac;
+            return static_cast<int16_t>(std::clamp(v, -32768.0, 32767.0));
+        };
+
+        dst[i * 2] = mix(l0, l1);
+        dst[i * 2 + 1] = mix(r0, r1);
+    }
+}
+
+uint32_t currentSinkLatencyUs(int sampleRate, int channels) {
+    // AAudio buffer (kBufferCapacityFrames) + a small margin; reported in the
+    // sink/stream descriptions so clients do not size their buffers for a 0 ms
+    // sink. The authoritative dynamic queue depth is in GET_PLAYBACK_LATENCY.
+    const int32_t frames = 2048; // kBufferCapacityFrames
+    if (sampleRate <= 0) sampleRate = 48000;
+    return static_cast<uint32_t>((static_cast<uint64_t>(frames) * 1000000ULL /
+                                 static_cast<uint64_t>(sampleRate)) +
+                                (channels > 2 ? 2000ULL : 0ULL));
+}
+
+void writeSinkInfo(PaTagStructWriter& reply, int sampleRate, int channels, uint32_t latencyUs) {
     reply.writeU32(0); // Sink index
     reply.writeString("alw_output");
     reply.writeString("Android Low-Latency AAudio Output");
@@ -329,11 +426,11 @@ void writeSinkInfo(PaTagStructWriter& reply, int sampleRate, int channels) {
     reply.writeBoolean(false); // Not muted
     reply.writeU32(0); // Monitor source index
     reply.writeString("alw_output.monitor");
-    reply.writeUsec(5000); // Latency 5ms
+    reply.writeUsec(latencyUs);
     reply.writeString("module-aaudio-sink");
     reply.writeU32(0x0004); // PA_SINK_LATENCY
     reply.writeEmptyProplist();
-    reply.writeUsec(5000); // Configured latency
+    reply.writeUsec(latencyUs); // Configured latency
     reply.writeVolume(65536); // Base volume
     reply.writeU32(0); // PA_SINK_RUNNING
     reply.writeU32(65536); // n_volume_steps
@@ -344,7 +441,7 @@ void writeSinkInfo(PaTagStructWriter& reply, int sampleRate, int channels) {
     reply.writeFormatInfoPcm();
 }
 
-void writeSourceInfo(PaTagStructWriter& reply, int sampleRate, int channels) {
+void writeSourceInfo(PaTagStructWriter& reply, int sampleRate, int channels, uint32_t latencyUs) {
     reply.writeU32(0); // Source index
     reply.writeString("alw_output.monitor");
     reply.writeString("Monitor of Android Low-Latency AAudio Output");
@@ -355,11 +452,11 @@ void writeSourceInfo(PaTagStructWriter& reply, int sampleRate, int channels) {
     reply.writeBoolean(false); // Not muted
     reply.writeU32(0); // Monitor of sink
     reply.writeString("alw_output");
-    reply.writeUsec(5000);
+    reply.writeUsec(latencyUs);
     reply.writeString("module-aaudio-sink");
     reply.writeU32(0); // flags
     reply.writeEmptyProplist();
-    reply.writeUsec(5000);
+    reply.writeUsec(latencyUs);
     reply.writeVolume(65536);
     reply.writeU32(0); // PA_SOURCE_RUNNING
     reply.writeU32(65536);
@@ -388,8 +485,14 @@ bool AudioBridgeServer::start(const std::string& socketPath, int sampleRate, int
     }
 
     m_socketPath = socketPath;
-    m_sampleRate = sampleRate > 0 ? sampleRate : 48000;
-    m_channels = channels > 0 ? channels : 2;
+    // The bridge intentionally exposes a single 48 kHz/stereo sink; forcing the
+    // format keeps the ring, PA indices and AAudio stream identical.
+    m_sampleRate = kOutputSampleRate;
+    m_channels = kOutputChannels;
+    if (sampleRate != kOutputSampleRate || channels != kOutputChannels) {
+        LOGW("Audio bridge requested %d Hz/%d ch; forcing %d Hz/%d ch",
+             sampleRate, channels, kOutputSampleRate, kOutputChannels);
+    }
 
     size_t slashPos = m_socketPath.find_last_of('/');
     if (slashPos != std::string::npos && slashPos > 0) {
@@ -434,39 +537,29 @@ bool AudioBridgeServer::start(const std::string& socketPath, int sampleRate, int
         return false;
     }
 
-    AAudioStreamBuilder* builder = nullptr;
-    aaudio_result_t result = AAudio_createStreamBuilder(&builder);
-    if (result == AAUDIO_OK && builder != nullptr) {
-        AAudioStreamBuilder_setSampleRate(builder, m_sampleRate);
-        AAudioStreamBuilder_setChannelCount(builder, m_channels);
-        AAudioStreamBuilder_setFormat(builder, AAUDIO_FORMAT_PCM_I16);
-        AAudioStreamBuilder_setDirection(builder, AAUDIO_DIRECTION_OUTPUT);
-        AAudioStreamBuilder_setPerformanceMode(builder, AAUDIO_PERFORMANCE_MODE_LOW_LATENCY);
-        AAudioStreamBuilder_setSharingMode(builder, AAUDIO_SHARING_MODE_SHARED);
+    m_framesRead.store(0);
+    m_framesHandedToAaudio.store(0);
+    m_starvedFrames.store(0);
+    m_lastError.store(AAUDIO_OK);
+    m_restartAttempts.store(0);
+    outputRing_.reset();
 
-        result = AAudioStreamBuilder_openStream(builder, &m_stream);
-        AAudioStreamBuilder_delete(builder);
-
-        if (result == AAUDIO_OK && m_stream != nullptr) {
-            result = AAudioStream_requestStart(m_stream);
-            if (result == AAUDIO_OK) {
-                m_isNullSink.store(false);
-                LOGI("AAudio stream active: sampleRate=%d, channels=%d, low-latency", m_sampleRate, m_channels);
-            } else {
-                LOGW("AAudioStream_requestStart failed (%d), falling back to null sink", result);
-                AAudioStream_close(m_stream);
-                m_stream = nullptr;
-                m_isNullSink.store(true);
-            }
-        } else {
-            LOGW("AAudioStreamBuilder_openStream failed (%d), falling back to null sink", result);
-            m_stream = nullptr;
-            m_isNullSink.store(true);
-        }
-    } else {
-        LOGW("AAudio_createStreamBuilder failed, falling back to null sink");
-        m_stream = nullptr;
+    if (!openAAudioStream()) {
+        // Keep the PA server alive in null-sink mode so clients fail softly.
         m_isNullSink.store(true);
+        LOGW("AAudio unavailable; audio bridge running in null-sink mode");
+    } else {
+        // Pre-fill one callback period of silence so the first callback cannot
+        // underrun before the client's first packet arrives.
+        std::vector<int16_t> silence(static_cast<size_t>(kCallbackFrames), 0);
+        pushPcm(silence.data(), silence.size());
+        m_isNullSink.store(false);
+        LOGI("AAudio stream active: %d Hz, %d ch, buffer=%d frames, burst=%d, callback=%d",
+             AAudioStream_getSampleRate(m_stream),
+             AAudioStream_getChannelCount(m_stream),
+             AAudioStream_getBufferCapacityInFrames(m_stream),
+             AAudioStream_getFramesPerBurst(m_stream),
+             AAudioStream_getFramesPerDataCallback(m_stream));
     }
 
     m_running.store(true);
@@ -504,19 +597,423 @@ void AudioBridgeServer::stop() {
         unlink(m_socketPath.c_str());
     }
 
+    closeAAudioStream();
+    outputRing_.reset();
+    m_framesRead.store(0);
+    m_framesHandedToAaudio.store(0);
+    m_starvedFrames.store(0);
+    m_lastError.store(AAUDIO_OK);
+    m_isNullSink.store(false);
+    LOGI("Audio bridge server stopped");
+}
+
+aaudio_data_callback_result_t AudioBridgeServer::AAudioDataCallback(AAudioStream* /*stream*/, void* userData,
+                                                                    void* audioData, int32_t numFrames) {
+    return static_cast<AudioBridgeServer*>(userData)->onAudioCallback(audioData, numFrames);
+}
+
+void AudioBridgeServer::AAudioErrorCallback(AAudioStream* stream, void* userData, aaudio_result_t error) {
+    static_cast<AudioBridgeServer*>(userData)->onAudioError(stream, error);
+}
+
+aaudio_data_callback_result_t AudioBridgeServer::onAudioCallback(void* audioData, int32_t numFrames) {
+    if (numFrames <= 0) return AAUDIO_CALLBACK_RESULT_CONTINUE;
+    int16_t* out = static_cast<int16_t*>(audioData);
+    const size_t want = static_cast<size_t>(numFrames);
+    size_t got = outputRing_.read(out, want);
+    if (got < want) {
+        // The ring was briefly empty (producer stalled). Pad silence and count
+        // it: this is a real glitch, never a silent drop.
+        std::memset(out + got * 2, 0, (want - got) * sizeof(int16_t) * 2);
+        m_starvedFrames.fetch_add(static_cast<int64_t>(want - got), std::memory_order_relaxed);
+    }
+    m_framesHandedToAaudio.fetch_add(numFrames, std::memory_order_relaxed);
+    return AAUDIO_CALLBACK_RESULT_CONTINUE;
+}
+
+void AudioBridgeServer::onAudioError(AAudioStream* /*stream*/, aaudio_result_t error) {
+    if (m_lastError.load() != error) {
+        LOGW("AAudio stream error: %d (%s)", error, AAudio_convertResultToText(error));
+    }
+    m_lastError.store(error);
+}
+
+bool AudioBridgeServer::openAAudioStream() {
+    AAudioStreamBuilder* builder = nullptr;
+    aaudio_result_t result = AAudio_createStreamBuilder(&builder);
+    if (result != AAUDIO_OK || builder == nullptr) {
+        LOGE("AAudio_createStreamBuilder failed: %d", result);
+        return false;
+    }
+
+    AAudioStreamBuilder_setSampleRate(builder, kOutputSampleRate);
+    AAudioStreamBuilder_setChannelCount(builder, kOutputChannels);
+    AAudioStreamBuilder_setFormat(builder, AAUDIO_FORMAT_PCM_I16);
+    AAudioStreamBuilder_setDirection(builder, AAUDIO_DIRECTION_OUTPUT);
+    AAudioStreamBuilder_setPerformanceMode(builder, AAUDIO_PERFORMANCE_MODE_LOW_LATENCY);
+    AAudioStreamBuilder_setSharingMode(builder, AAUDIO_SHARING_MODE_SHARED);
+
+    // Explicit low-latency configuration: a bounded buffer and a fixed callback
+    // period. 2048 frames (~42.7 ms) gives the audio thread scheduling slack;
+    // 256 frames (~5.3 ms) keeps the callback period small.
+    AAudioStreamBuilder_setBufferCapacityInFrames(builder, kBufferCapacityFrames);
+    AAudioStreamBuilder_setFramesPerDataCallback(builder, kCallbackFrames);
+    AAudioStreamBuilder_setDataCallback(builder, &AudioBridgeServer::AAudioDataCallback, this);
+    AAudioStreamBuilder_setErrorCallback(builder, &AudioBridgeServer::AAudioErrorCallback, this);
+
+    AAudioStream* stream = nullptr;
+    result = AAudioStreamBuilder_openStream(builder, &stream);
+    AAudioStreamBuilder_delete(builder);
+
+    if (result != AAUDIO_OK || stream == nullptr) {
+        LOGE("AAudioStreamBuilder_openStream failed: %d (%s)", result, AAudio_convertResultToText(result));
+        m_lastError.store(result);
+        return false;
+    }
+
+    m_stream = stream;
+    result = AAudioStream_requestStart(m_stream);
+    if (result != AAUDIO_OK) {
+        LOGE("AAudioStream_requestStart failed: %d (%s)", result, AAudio_convertResultToText(result));
+        closeAAudioStream();
+        m_lastError.store(result);
+        return false;
+    }
+
+    m_lastError.store(AAUDIO_OK);
+    LOGI("AAudio stream configured: capacity=%d burst=%d callback=%d mode=%d actualRate=%d",
+         AAudioStream_getBufferCapacityInFrames(m_stream),
+         AAudioStream_getFramesPerBurst(m_stream),
+         AAudioStream_getFramesPerDataCallback(m_stream),
+         static_cast<int>(AAudioStream_getPerformanceMode(m_stream)),
+         AAudioStream_getSampleRate(m_stream));
+    return true;
+}
+
+void AudioBridgeServer::closeAAudioStream() {
     if (m_stream != nullptr) {
         AAudioStream_requestStop(m_stream);
         AAudioStream_close(m_stream);
         m_stream = nullptr;
     }
+}
 
-    m_isNullSink.store(false);
-    LOGI("Audio bridge server stopped");
+void AudioBridgeServer::restartStreamIfFailed() {
+    const int32_t attempts = m_restartAttempts.load();
+    if (attempts >= 10) {
+        LOGE("AAudio restart attempts exhausted (last error %d)", m_lastError.load());
+        return;
+    }
+
+    LOGW("Restarting AAudio stream after error %d (%s), attempt %d",
+         m_lastError.load(), AAudio_convertResultToText(m_lastError.load()), attempts + 1);
+    closeAAudioStream();
+    // Do not reset the ring here: the data callback may still be draining it,
+    // and resetting a lock-free ring from another thread is unsafe. The new
+    // stream simply resumes from whatever is buffered.
+
+    std::this_thread::sleep_for(std::chrono::milliseconds(200 + attempts * 200));
+    if (openAAudioStream()) {
+        std::vector<int16_t> silence(static_cast<size_t>(kCallbackFrames), 0);
+        pushPcm(silence.data(), silence.size());
+        m_restartAttempts.store(0);
+        LOGI("AAudio stream restored");
+    } else {
+        m_restartAttempts.store(attempts + 1);
+    }
+}
+
+void AudioBridgeServer::pushPcm(const int16_t* pcm, size_t frames) {
+    if (pcm == nullptr || frames == 0) return;
+    const size_t written = outputRing_.write(pcm, frames);
+    m_framesRead.fetch_add(static_cast<int64_t>(written), std::memory_order_relaxed);
+}
+
+void AudioBridgeServer::sendPlaybackRequest(int clientFd, uint32_t channel, size_t frames) {
+    // The credit is expressed in the stream's own format (bytes/frame), so a
+    // mono or 44.1 kHz client is not told to write 48 kHz/stereo-sized packets.
+    auto streamIt = g_clientStreams[clientFd].find(channel);
+    const StreamFormat fmt = (streamIt != g_clientStreams[clientFd].end())
+                                 ? streamIt->second
+                                 : StreamFormat{PA_SAMPLE_S16LE, 2, kOutputSampleRate};
+    const size_t inFrameBytes =
+        sampleBytesPerSample(fmt.sampleFormat) * fmt.channels;
+    uint32_t bytes = static_cast<uint32_t>(
+        std::min<size_t>(frames, (1024 * 1024) / std::max<size_t>(inFrameBytes, 1)) *
+        inFrameBytes);
+    PaTagStructWriter req;
+    req.writeU32(PA_COMMAND_REQUEST);
+    req.writeU32(0);
+    req.writeU32(channel);
+    req.writeU32(bytes);
+    sendRawPacket(clientFd, PA_CHANNEL_CONTROL, req.data());
+}
+
+bool AudioBridgeServer::handleAudioPacket(int clientFd, std::vector<uint8_t>& buffer, uint32_t& length,
+                                          uint32_t channel, const StreamFormat& inputFormat) {
+    // The ring/AAudio format is fixed to 48k S16 stereo; the client's packet
+    // format (requested in CREATE_PLAYBACK_STREAM) is converted here.
+    const size_t bytesPerSample = sampleBytesPerSample(inputFormat.sampleFormat);
+    const size_t inFrameBytes = bytesPerSample * inputFormat.channels;
+    if (inFrameBytes == 0) {
+        buffer.erase(buffer.begin(), buffer.begin() + PA_PACKET_HEADER_SIZE + length);
+        return true;
+    }
+    const size_t totalInFrames = length / inFrameBytes;
+    if (totalInFrames == 0) {
+        buffer.erase(buffer.begin(), buffer.begin() + PA_PACKET_HEADER_SIZE + length);
+        return true;
+    }
+
+    const double ratio = static_cast<double>(inputFormat.sampleRate) / 48000.0;
+    if (ratio <= 0.0) {
+        buffer.erase(buffer.begin(), buffer.begin() + PA_PACKET_HEADER_SIZE + length);
+        return true;
+    }
+
+    // Convert the packet's input frames to 48k stereo output. The ring may not
+    // hold all output frames at once; leave the remainder for the next drain.
+    double inFramePos = 0.0; // fractional input frame offset (resampler continuity)
+    while (inFramePos < static_cast<double>(totalInFrames)) {
+        const size_t space = outputRing_.freeFrames();
+        if (space == 0) {
+            sendPlaybackRequest(clientFd, channel, 0);
+            return false;
+        }
+        const double remainingIn = static_cast<double>(totalInFrames) - inFramePos;
+        const size_t maxOut = static_cast<size_t>(remainingIn / ratio);
+        const size_t outFrames = std::min({space, maxOut, static_cast<size_t>(4096)});
+        if (outFrames == 0) {
+            sendPlaybackRequest(clientFd, channel, 0);
+            return false;
+        }
+
+        std::vector<int16_t> converted(outFrames * 2);
+        convertPcmToOutput(buffer.data() + PA_PACKET_HEADER_SIZE, length,
+                           inputFormat, converted.data(), outFrames, inFramePos);
+
+        const size_t pushed = outputRing_.write(converted.data(), outFrames);
+        if (pushed == 0) {
+            sendPlaybackRequest(clientFd, channel, 0);
+            return false;
+        }
+        m_framesRead.fetch_add(static_cast<int64_t>(pushed), std::memory_order_relaxed);
+
+        // Advance the input position by the input frames consumed.
+        inFramePos += static_cast<double>(pushed) * ratio;
+    }
+
+    // The whole packet has been consumed.
+    buffer.erase(buffer.begin(), buffer.begin() + PA_PACKET_HEADER_SIZE + length);
+    return true;
+}
+
+void AudioBridgeServer::handleClientData(int clientFd, std::vector<uint8_t>& buffer) {
+    while (buffer.size() >= PA_PACKET_HEADER_SIZE) {
+        uint32_t hdr[5];
+        std::memcpy(hdr, buffer.data(), PA_PACKET_HEADER_SIZE);
+        uint32_t length = ntohl(hdr[0]);
+        uint32_t channel = ntohl(hdr[1]);
+
+        if (length > 4 * 1024 * 1024) {
+            LOGW("Corrupt packet length %u, dropping client data", length);
+            buffer.clear();
+            return;
+        }
+
+        if (buffer.size() < PA_PACKET_HEADER_SIZE + length) {
+            return;
+        }
+
+        if (channel == PA_CHANNEL_CONTROL) {
+            const uint8_t* payload = buffer.data() + PA_PACKET_HEADER_SIZE;
+            PaTagStructReader reader(payload, length);
+            uint32_t command = 0;
+            uint32_t reqTag = 0;
+            if (reader.readU32(command) && reader.readU32(reqTag)) {
+                LOGI("PA rx cmd=%u tag=%u len=%u (fd=%d)", command, reqTag, length, clientFd);
+                PaTagStructWriter reply;
+                if (command == PA_COMMAND_AUTH) {
+                    reply.writeU32(PA_PROTOCOL_VERSION);
+                    sendPulseReply(clientFd, reqTag, reply.data());
+                } else if (command == PA_COMMAND_SET_CLIENT_NAME) {
+                    reply.writeU32(1); // Client index
+                    sendPulseReply(clientFd, reqTag, reply.data());
+                } else if (command == PA_COMMAND_GET_SERVER_INFO) {
+                    reply.writeString("pulseaudio");
+                    reply.writeString("17.0");
+                    reply.writeString("alw");
+                    reply.writeString("alw-workstation");
+                    reply.writeSampleSpec(PA_SAMPLE_S16LE, static_cast<uint8_t>(m_channels),
+                                         static_cast<uint32_t>(m_sampleRate));
+                    reply.writeString("alw_output");
+                    reply.writeString("alw_output.monitor");
+                    reply.writeU32(0x414C5700u);
+                    reply.writeChannelMap(static_cast<uint8_t>(m_channels));
+                    sendPulseReply(clientFd, reqTag, reply.data());
+                } else if (command == PA_COMMAND_GET_SINK_INFO || command == PA_COMMAND_GET_SINK_INFO_LIST) {
+                    writeSinkInfo(reply, m_sampleRate, m_channels,
+                                  currentSinkLatencyUs(m_sampleRate, m_channels));
+                    sendPulseReply(clientFd, reqTag, reply.data());
+                } else if (command == PA_COMMAND_GET_SOURCE_INFO || command == PA_COMMAND_GET_SOURCE_INFO_LIST) {
+                    writeSourceInfo(reply, m_sampleRate, m_channels,
+                                    currentSinkLatencyUs(m_sampleRate, m_channels));
+                    sendPulseReply(clientFd, reqTag, reply.data());
+                } else if (command == PA_COMMAND_LOOKUP_SINK || command == PA_COMMAND_LOOKUP_SOURCE) {
+                    reply.writeU32(0);
+                    sendPulseReply(clientFd, reqTag, reply.data());
+                } else if (command == PA_COMMAND_STAT) {
+                    reply.writeU32(0);
+                    reply.writeU32(0);
+                    reply.writeU32(0);
+                    reply.writeU32(0);
+                    reply.writeU32(0);
+                    sendPulseReply(clientFd, reqTag, reply.data());
+                } else if (command == PA_COMMAND_GET_PLAYBACK_LATENCY) {
+                    int64_t written = m_framesRead.load(std::memory_order_relaxed);
+                    int64_t handed = m_framesHandedToAaudio.load(std::memory_order_relaxed);
+                    uint32_t streamIdx = 0;
+                    uint32_t localSec = 0, localUsec = 0;
+                    (void)reader.readU32(streamIdx);
+                    // Report the indices in the stream's own format so a mono or
+                    // 44.1 kHz client computes a sane latency, not 48k/stereo bytes.
+                    auto streamIt = g_clientStreams[clientFd].find(streamIdx);
+                    const StreamFormat fmt = (streamIt != g_clientStreams[clientFd].end())
+                                                 ? streamIt->second
+                                                 : StreamFormat{PA_SAMPLE_S16LE, 2, kOutputSampleRate};
+                    const size_t inFrameBytes =
+                        sampleBytesPerSample(fmt.sampleFormat) * fmt.channels;
+                    const double rateRatio = static_cast<double>(fmt.sampleRate) / 48000.0;
+                    const int64_t writtenBytes = static_cast<int64_t>(
+                        static_cast<double>(written) * rateRatio * static_cast<double>(inFrameBytes));
+                    const int64_t handedBytes = static_cast<int64_t>(
+                        static_cast<double>(handed) * rateRatio * static_cast<double>(inFrameBytes));
+                    if (!reader.readTimeval(localSec, localUsec)) {
+                        struct timeval tvNow {};
+                        gettimeofday(&tvNow, nullptr);
+                        localSec = static_cast<uint32_t>(tvNow.tv_sec);
+                        localUsec = static_cast<uint32_t>(tvNow.tv_usec);
+                    }
+                    struct timeval tv {};
+                    gettimeofday(&tv, nullptr);
+
+                    reply.writeUsec(currentSinkLatencyUs(m_sampleRate, m_channels)); // sink_usec: never report 0
+                    reply.writeUsec(0); // source_usec
+                    reply.writeBoolean(true); // playing
+                    reply.writeTimeval(localSec, localUsec);
+                    reply.writeTimeval(static_cast<uint32_t>(tv.tv_sec), static_cast<uint32_t>(tv.tv_usec));
+                    reply.writeS64(writtenBytes);
+                    reply.writeS64(handedBytes);
+                    reply.writeU64(0); // underrun_for (v13+)
+                    reply.writeU64(0); // playing_for (v13+)
+                    sendPulseReply(clientFd, reqTag, reply.data());
+                } else if (command == PA_COMMAND_CREATE_PLAYBACK_STREAM) {
+                    // The sink is a fixed 48 kHz/S16/stereo endpoint. Validate
+                    // the client's request, but advertise/use the sink format so
+                    // the ring and the PA latency indices are exact.
+                    StreamFormat requested;
+                    requested.sampleFormat = PA_SAMPLE_S16LE;
+                    requested.channels = static_cast<uint8_t>(m_channels);
+                    requested.sampleRate = static_cast<uint32_t>(m_sampleRate);
+
+                    uint8_t reqFmt = 0, reqCh = 0;
+                    uint32_t reqRate = 0;
+                    if (reader.readSampleSpec(reqFmt, reqCh, reqRate)) {
+                        if ((reqFmt == PA_SAMPLE_S16LE || reqFmt == PA_SAMPLE_FLOAT32LE ||
+                             reqFmt == PA_SAMPLE_S32LE || reqFmt == PA_SAMPLE_U8) &&
+                            (reqCh == 1 || reqCh == 2) &&
+                            reqRate >= 8000 && reqRate <= 192000) {
+                            requested.sampleFormat = reqFmt;
+                            requested.channels = reqCh;
+                            requested.sampleRate = reqRate;
+                        }
+                    }
+
+                    // Honor the client's requested format (e.g. mono 48 kHz or
+                    // 44.1 kHz stereo); the converter in handleAudioPacket maps
+                    // it onto the fixed 48 kHz/S16/stereo AAudio ring.
+                    StreamFormat fmt = requested;
+                    uint32_t chanId = static_cast<uint32_t>(g_clientStreams[clientFd].size());
+                    g_clientStreams[clientFd][chanId] = fmt;
+
+                    reply.writeU32(chanId);   // Stream index
+                    reply.writeU32(chanId);   // Channel ID
+                    reply.writeU32(65536);    // Requested bytes
+                    reply.writeU32(131072);   // Maxlength
+                    reply.writeU32(32768);    // Tlength
+                    reply.writeU32(4096);     // Prebuf
+                    reply.writeU32(4096);     // Minreq
+                    reply.writeSampleSpec(fmt.sampleFormat, fmt.channels, fmt.sampleRate);
+                    reply.writeChannelMap(fmt.channels);
+                    reply.writeU32(0);        // Sink index
+                    reply.writeString("alw_output");
+                    reply.writeBoolean(false); // Not suspended
+                    reply.writeUsec(5000);     // configured sink latency (legacy PA value; dynamic latency is reported by GET_PLAYBACK_LATENCY)
+                    reply.writeFormatInfoPcm();
+                    sendPulseReply(clientFd, reqTag, reply.data());
+                    LOGI("Playback stream created (fd=%d chan=%u fmt=%u/%u/%u, tlength=32768, sinkLat=5000us)",
+                         clientFd, chanId, fmt.sampleFormat, fmt.channels, fmt.sampleRate);
+                    // First flow-control credit: whatever free ring space exists.
+                    sendPlaybackRequest(clientFd, chanId,
+                                        std::min<size_t>(outputRing_.freeFrames(), kMaxRequestFrames));
+                } else if (command == PA_COMMAND_DELETE_PLAYBACK_STREAM) {
+                    uint32_t streamIdx = 0;
+                    if (reader.readU32(streamIdx)) {
+                        g_clientStreams[clientFd].erase(streamIdx);
+                    }
+                    sendPulseReply(clientFd, reqTag, reply.data());
+                } else if (command == PA_COMMAND_GET_MODULE_INFO_LIST ||
+                           command == PA_COMMAND_GET_CLIENT_INFO_LIST ||
+                           command == PA_COMMAND_GET_SINK_INPUT_INFO_LIST ||
+                           command == PA_COMMAND_GET_SOURCE_OUTPUT_INFO_LIST ||
+                           command == PA_COMMAND_GET_SAMPLE_INFO_LIST ||
+                           command == PA_COMMAND_SUBSCRIBE ||
+                           command == PA_COMMAND_SET_SINK_VOLUME ||
+                           command == PA_COMMAND_SET_SINK_INPUT_VOLUME ||
+                           command == PA_COMMAND_SET_SINK_MUTE ||
+                           command == PA_COMMAND_DRAIN_PLAYBACK_STREAM ||
+                           command == PA_COMMAND_CORK_PLAYBACK_STREAM ||
+                           command == PA_COMMAND_FLUSH_PLAYBACK_STREAM ||
+                           command == PA_COMMAND_TRIGGER_PLAYBACK_STREAM ||
+                           command == PA_COMMAND_SET_PLAYBACK_STREAM_NAME ||
+                           command == PA_COMMAND_PREBUF_PLAYBACK_STREAM) {
+                    sendPulseReply(clientFd, reqTag, reply.data());
+                } else if (command == PA_COMMAND_EXIT) {
+                    sendPulseReply(clientFd, reqTag, reply.data());
+                } else {
+                    LOGW("Unhandled PulseAudio command=%u tag=%u", command, reqTag);
+                    PaTagStructWriter errReply;
+                    errReply.writeU32(PA_COMMAND_ERROR);
+                    errReply.writeU32(reqTag);
+                    errReply.writeU32(15); // PA_ERR_NOTSUPPORTED
+                    sendRawPacket(clientFd, PA_CHANNEL_CONTROL, errReply.data());
+                }
+            } else {
+                LOGW("Malformed PulseAudio control packet (len=%u)", length);
+            }
+            buffer.erase(buffer.begin(), buffer.begin() + PA_PACKET_HEADER_SIZE + length);
+        } else {
+            // Audio PCM data stream packet. handleAudioPacket may split it when
+            // the ring is full and leaves the remaining length in the buffer.
+            auto streamIt = g_clientStreams[clientFd].find(channel);
+            const StreamFormat inputFormat = (streamIt != g_clientStreams[clientFd].end())
+                                                ? streamIt->second
+                                                : StreamFormat{PA_SAMPLE_S16LE, 2, kOutputSampleRate};
+            if (!handleAudioPacket(clientFd, buffer, length, channel, inputFormat)) {
+                return;
+            }
+        }
+    }
 }
 
 void AudioBridgeServer::serverLoop() {
     pthread_setname_np(pthread_self(), "alw-audio-loop");
     std::map<int, std::vector<uint8_t>> clientBuffers;
+
+    using clock = std::chrono::steady_clock;
+    auto lastRequestBeat = clock::now();
+    auto lastStats = clock::now();
+    auto lastRestart = clock::now();
 
     while (m_running.load()) {
         std::vector<struct pollfd> pollFds;
@@ -527,7 +1024,8 @@ void AudioBridgeServer::serverLoop() {
             pollFds.push_back({pair.first, POLLIN | POLLHUP | POLLERR, 0});
         }
 
-        int ret = poll(pollFds.data(), pollFds.size(), -1);
+        // 50 ms timeout: wake up for flow-control heartbeats, stats and restarts.
+        int ret = poll(pollFds.data(), pollFds.size(), 50);
         if (ret < 0) {
             if (errno == EINTR) continue;
             LOGE("poll() failed in audio serverLoop: %s", strerror(errno));
@@ -564,7 +1062,8 @@ void AudioBridgeServer::serverLoop() {
                     auto& buf = clientBuffers[cFd];
                     buf.insert(buf.end(), readBuf, readBuf + bytesRead);
                     handleClientData(cFd, buf);
-                } else if (bytesRead == 0 || (bytesRead < 0 && errno != EAGAIN && errno != EWOULDBLOCK)) {
+                } else if (bytesRead == 0 ||
+                           (bytesRead < 0 && errno != EAGAIN && errno != EWOULDBLOCK)) {
                     clientsToRemove.push_back(cFd);
                 }
             }
@@ -576,254 +1075,49 @@ void AudioBridgeServer::serverLoop() {
             g_clientStreams.erase(cFd);
             LOGI("PulseAudio client disconnected (fd=%d)", cFd);
         }
+
+        const auto now = clock::now();
+
+        // Flow-control heartbeat: clients that are idle (or whose ring credit
+        // was zeroed when the ring filled) get a fresh REQUEST at least every
+        // 50 ms. Credit is capped by the free ring space, so this cannot make
+        // the client run past the buffer.
+        if (now - lastRequestBeat >= std::chrono::milliseconds(50)) {
+            lastRequestBeat = now;
+            for (const auto& pair : clientBuffers) {
+                int cFd = pair.first;
+                auto it = g_clientStreams.find(cFd);
+                if (it == g_clientStreams.end()) continue;
+                for (const auto& stream : it->second) {
+                    sendPlaybackRequest(cFd, stream.first,
+                                        std::min<size_t>(outputRing_.freeFrames(), kMaxRequestFrames));
+                }
+            }
+        }
+
+        // Recover from AAudio stream errors/disconnects without restarting the
+        // PulseAudio clients or dropping their stream state.
+        if (m_lastError.load() != AAUDIO_OK && now - lastRestart >= std::chrono::seconds(1)) {
+            lastRestart = now;
+            restartStreamIfFailed();
+        }
+
+        if (now - lastStats >= std::chrono::seconds(1)) {
+            lastStats = now;
+            LOGI("AAudio stats: xrun=%d starvedFrames=%lld ring=%zu/%zu latency=%.1fms "
+                 "read=%lld handed=%lld",
+                 getUnderrunCount(),
+                 static_cast<long long>(m_starvedFrames.load(std::memory_order_relaxed)),
+                 outputRing_.available(), outputRing_.capacity(), getLatencyMs(),
+                 static_cast<long long>(m_framesRead.load(std::memory_order_relaxed)),
+                 static_cast<long long>(m_framesHandedToAaudio.load(std::memory_order_relaxed)));
+        }
     }
 
     for (const auto& pair : clientBuffers) {
         close(pair.first);
     }
     g_clientStreams.clear();
-}
-
-void AudioBridgeServer::handleClientData(int clientFd, std::vector<uint8_t>& buffer) {
-    while (buffer.size() >= PA_PACKET_HEADER_SIZE) {
-        uint32_t hdr[5];
-        std::memcpy(hdr, buffer.data(), PA_PACKET_HEADER_SIZE);
-        uint32_t length = ntohl(hdr[0]);
-        uint32_t channel = ntohl(hdr[1]);
-
-        if (length > 4 * 1024 * 1024) {
-            LOGW("Corrupt packet length %u, dropping client data", length);
-            buffer.clear();
-            return;
-        }
-
-        uint32_t totalPacketSize = PA_PACKET_HEADER_SIZE + length;
-        if (buffer.size() < totalPacketSize) {
-            return;
-        }
-
-        if (channel == PA_CHANNEL_CONTROL) {
-            const uint8_t* payload = buffer.data() + PA_PACKET_HEADER_SIZE;
-            PaTagStructReader reader(payload, length);
-            uint32_t command = 0;
-            uint32_t reqTag = 0;
-            if (reader.readU32(command) && reader.readU32(reqTag)) {
-                LOGI("PA rx cmd=%u tag=%u len=%u (fd=%d)", command, reqTag, length, clientFd);
-                PaTagStructWriter reply;
-                if (command == PA_COMMAND_AUTH) {
-                    reply.writeU32(PA_PROTOCOL_VERSION);
-                    sendPulseReply(clientFd, reqTag, reply.data());
-                } else if (command == PA_COMMAND_SET_CLIENT_NAME) {
-                    reply.writeU32(1); // Client index
-                    sendPulseReply(clientFd, reqTag, reply.data());
-                } else if (command == PA_COMMAND_GET_SERVER_INFO) {
-                    reply.writeString("pulseaudio");
-                    reply.writeString("17.0");
-                    reply.writeString("alw");
-                    reply.writeString("alw-workstation");
-                    reply.writeSampleSpec(PA_SAMPLE_S16LE, static_cast<uint8_t>(m_channels), static_cast<uint32_t>(m_sampleRate));
-                    reply.writeString("alw_output");
-                    reply.writeString("alw_output.monitor");
-                    reply.writeU32(0x414C5700u);
-                    reply.writeChannelMap(static_cast<uint8_t>(m_channels));
-                    sendPulseReply(clientFd, reqTag, reply.data());
-                } else if (command == PA_COMMAND_GET_SINK_INFO || command == PA_COMMAND_GET_SINK_INFO_LIST) {
-                    writeSinkInfo(reply, m_sampleRate, m_channels);
-                    sendPulseReply(clientFd, reqTag, reply.data());
-                } else if (command == PA_COMMAND_GET_SOURCE_INFO || command == PA_COMMAND_GET_SOURCE_INFO_LIST) {
-                    writeSourceInfo(reply, m_sampleRate, m_channels);
-                    sendPulseReply(clientFd, reqTag, reply.data());
-                } else if (command == PA_COMMAND_LOOKUP_SINK || command == PA_COMMAND_LOOKUP_SOURCE) {
-                    reply.writeU32(0);
-                    sendPulseReply(clientFd, reqTag, reply.data());
-                } else if (command == PA_COMMAND_STAT) {
-                    reply.writeU32(0);
-                    reply.writeU32(0);
-                    reply.writeU32(0);
-                    reply.writeU32(0);
-                    reply.writeU32(0);
-                    sendPulseReply(clientFd, reqTag, reply.data());
-                } else if (command == PA_COMMAND_GET_PLAYBACK_LATENCY) {
-                    int64_t bytesWritten = m_framesWritten.load() * m_channels * static_cast<int64_t>(sizeof(int16_t));
-                    uint32_t streamIdx = 0;
-                    uint32_t localSec = 0, localUsec = 0;
-                    (void)reader.readU32(streamIdx);
-                    if (!reader.readTimeval(localSec, localUsec)) {
-                        struct timeval tvNow {};
-                        gettimeofday(&tvNow, nullptr);
-                        localSec = static_cast<uint32_t>(tvNow.tv_sec);
-                        localUsec = static_cast<uint32_t>(tvNow.tv_usec);
-                    }
-                    struct timeval tv {};
-                    gettimeofday(&tv, nullptr);
-                    reply.writeUsec(5000); // sink_usec
-                    reply.writeUsec(0);    // source_usec
-                    reply.writeBoolean(true); // playing
-                    reply.writeTimeval(localSec, localUsec); // local (echoed from client)
-                    reply.writeTimeval(static_cast<uint32_t>(tv.tv_sec), static_cast<uint32_t>(tv.tv_usec)); // remote
-                    reply.writeS64(bytesWritten); // write_index
-                    reply.writeS64(bytesWritten); // read_index
-                    reply.writeU64(0); // underrun_for (v13+)
-                    reply.writeU64(0); // playing_for (v13+)
-                    sendPulseReply(clientFd, reqTag, reply.data());
-                } else if (command == PA_COMMAND_CREATE_PLAYBACK_STREAM) {
-                    StreamFormat fmt;
-                    fmt.sampleFormat = PA_SAMPLE_S16LE;
-                    fmt.channels = static_cast<uint8_t>(m_channels);
-                    fmt.sampleRate = static_cast<uint32_t>(m_sampleRate);
-
-                    uint8_t reqFmt = 0, reqCh = 0;
-                    uint32_t reqRate = 0;
-                    if (reader.readSampleSpec(reqFmt, reqCh, reqRate)) {
-                        if ((reqFmt == PA_SAMPLE_S16LE || reqFmt == PA_SAMPLE_FLOAT32LE ||
-                             reqFmt == PA_SAMPLE_S32LE || reqFmt == PA_SAMPLE_U8) &&
-                            (reqCh == 1 || reqCh == 2) &&
-                            reqRate >= 8000 && reqRate <= 192000) {
-                            fmt.sampleFormat = reqFmt;
-                            fmt.channels = reqCh;
-                            fmt.sampleRate = reqRate;
-                        }
-                    }
-
-                    uint32_t chanId = static_cast<uint32_t>(g_clientStreams[clientFd].size());
-                    g_clientStreams[clientFd][chanId] = fmt;
-
-                    reply.writeU32(chanId);   // Stream index
-                    reply.writeU32(chanId);   // Channel ID
-                    reply.writeU32(65536);    // Requested bytes
-                    reply.writeU32(131072);   // Maxlength
-                    reply.writeU32(32768);    // Tlength
-                    reply.writeU32(4096);     // Prebuf
-                    reply.writeU32(4096);     // Minreq
-                    reply.writeSampleSpec(fmt.sampleFormat, fmt.channels, fmt.sampleRate);
-                    reply.writeChannelMap(fmt.channels);
-                    reply.writeU32(0);        // Sink index
-                    reply.writeString("alw_output");
-                    reply.writeBoolean(false); // Not suspended
-                    reply.writeUsec(5000);    // Configured sink latency
-                    reply.writeFormatInfoPcm();
-                    sendPulseReply(clientFd, reqTag, reply.data());
-                    LOGI("Playback stream created (fd=%d chan=%u fmt=%u ch=%u rate=%u)",
-                         clientFd, chanId, fmt.sampleFormat, fmt.channels, fmt.sampleRate);
-                } else if (command == PA_COMMAND_DELETE_PLAYBACK_STREAM) {
-                    uint32_t streamIdx = 0;
-                    if (reader.readU32(streamIdx)) {
-                        g_clientStreams[clientFd].erase(streamIdx);
-                    }
-                    sendPulseReply(clientFd, reqTag, reply.data());
-                } else if (command == PA_COMMAND_GET_MODULE_INFO_LIST ||
-                           command == PA_COMMAND_GET_CLIENT_INFO_LIST ||
-                           command == PA_COMMAND_GET_SINK_INPUT_INFO_LIST ||
-                           command == PA_COMMAND_GET_SOURCE_OUTPUT_INFO_LIST ||
-                           command == PA_COMMAND_GET_SAMPLE_INFO_LIST ||
-                           command == PA_COMMAND_SUBSCRIBE ||
-                           command == PA_COMMAND_SET_SINK_VOLUME ||
-                           command == PA_COMMAND_SET_SINK_INPUT_VOLUME ||
-                           command == PA_COMMAND_SET_SINK_MUTE ||
-                           command == PA_COMMAND_DRAIN_PLAYBACK_STREAM ||
-                           command == PA_COMMAND_CORK_PLAYBACK_STREAM ||
-                           command == PA_COMMAND_FLUSH_PLAYBACK_STREAM ||
-                           command == PA_COMMAND_TRIGGER_PLAYBACK_STREAM ||
-                           command == PA_COMMAND_SET_PLAYBACK_STREAM_NAME ||
-                           command == PA_COMMAND_PREBUF_PLAYBACK_STREAM) {
-                    sendPulseReply(clientFd, reqTag, reply.data());
-                } else if (command == PA_COMMAND_EXIT) {
-                    sendPulseReply(clientFd, reqTag, reply.data());
-                } else {
-                    LOGW("Unhandled PulseAudio command=%u tag=%u", command, reqTag);
-                    PaTagStructWriter errReply;
-                    errReply.writeU32(PA_COMMAND_ERROR);
-                    errReply.writeU32(reqTag);
-                    errReply.writeU32(15); // PA_ERR_NOTSUPPORTED
-                    sendRawPacket(clientFd, PA_CHANNEL_CONTROL, errReply.data());
-                }
-            } else {
-                LOGW("Malformed PulseAudio control packet (len=%u)", length);
-            }
-        } else {
-            // Audio PCM data stream packet
-            const uint8_t* pcmBytes = buffer.data() + PA_PACKET_HEADER_SIZE;
-            StreamFormat fmt;
-            auto& streams = g_clientStreams[clientFd];
-            auto it = streams.find(channel);
-            if (it != streams.end()) {
-                fmt = it->second;
-            }
-
-            const size_t bytesPerSample =
-                (fmt.sampleFormat == PA_SAMPLE_U8) ? 1 :
-                (fmt.sampleFormat == PA_SAMPLE_S16LE) ? 2 : 4;
-            const size_t inFrameBytes = bytesPerSample * fmt.channels;
-            const size_t inFrames = (inFrameBytes > 0) ? (length / inFrameBytes) : 0;
-
-            if (inFrames > 0) {
-                if (fmt.sampleFormat == PA_SAMPLE_S16LE &&
-                    fmt.channels == m_channels &&
-                    fmt.sampleRate == static_cast<uint32_t>(m_sampleRate)) {
-                    writeAudio(reinterpret_cast<const int16_t*>(pcmBytes), static_cast<int32_t>(inFrames));
-                } else {
-                    std::vector<int16_t> stereoIn(inFrames * 2);
-                    for (size_t i = 0; i < inFrames; ++i) {
-                        int16_t l = 0, r = 0;
-                        auto readSample = [&](size_t ch) -> int16_t {
-                            const uint8_t* p = pcmBytes + (i * fmt.channels + ch) * bytesPerSample;
-                            if (fmt.sampleFormat == PA_SAMPLE_S16LE) {
-                                int16_t v = 0;
-                                std::memcpy(&v, p, 2);
-                                return v;
-                            } else if (fmt.sampleFormat == PA_SAMPLE_FLOAT32LE) {
-                                float f = 0.0f;
-                                std::memcpy(&f, p, 4);
-                                f = std::clamp(f, -1.0f, 1.0f);
-                                return static_cast<int16_t>(f * 32767.0f);
-                            } else if (fmt.sampleFormat == PA_SAMPLE_S32LE) {
-                                int32_t v = 0;
-                                std::memcpy(&v, p, 4);
-                                return static_cast<int16_t>(v >> 16);
-                            } else {
-                                return static_cast<int16_t>((static_cast<int>(p[0]) - 128) << 8);
-                            }
-                        };
-                        l = readSample(0);
-                        r = (fmt.channels > 1) ? readSample(1) : l;
-                        stereoIn[i * 2] = l;
-                        stereoIn[i * 2 + 1] = r;
-                    }
-
-                    if (fmt.sampleRate == static_cast<uint32_t>(m_sampleRate)) {
-                        writeAudio(stereoIn.data(), static_cast<int32_t>(inFrames));
-                    } else {
-                        const size_t outFrames = std::max<size_t>(
-                            1,
-                            static_cast<size_t>((static_cast<uint64_t>(inFrames) * m_sampleRate) / fmt.sampleRate)
-                        );
-                        std::vector<int16_t> resampled(outFrames * 2);
-                        for (size_t i = 0; i < outFrames; ++i) {
-                            double srcPos = (static_cast<double>(i) * fmt.sampleRate) / m_sampleRate;
-                            size_t idx0 = std::min(static_cast<size_t>(srcPos), inFrames - 1);
-                            size_t idx1 = std::min(idx0 + 1, inFrames - 1);
-                            double frac = srcPos - static_cast<double>(idx0);
-                            resampled[i * 2] = static_cast<int16_t>(
-                                stereoIn[idx0 * 2] * (1.0 - frac) + stereoIn[idx1 * 2] * frac);
-                            resampled[i * 2 + 1] = static_cast<int16_t>(
-                                stereoIn[idx0 * 2 + 1] * (1.0 - frac) + stereoIn[idx1 * 2 + 1] * frac);
-                        }
-                        writeAudio(resampled.data(), static_cast<int32_t>(outFrames));
-                    }
-                }
-            }
-
-            // Replenish client send quota so streaming continues
-            PaTagStructWriter req;
-            req.writeU32(PA_COMMAND_REQUEST);
-            req.writeU32(0);
-            req.writeU32(channel);
-            req.writeU32(length);
-            sendRawPacket(clientFd, PA_CHANNEL_CONTROL, req.data());
-        }
-
-        buffer.erase(buffer.begin(), buffer.begin() + totalPacketSize);
-    }
 }
 
 void AudioBridgeServer::sendPulseReply(int clientFd, uint32_t reqTag, const std::vector<uint8_t>& payload) {
@@ -836,56 +1130,15 @@ void AudioBridgeServer::sendPulseReply(int clientFd, uint32_t reqTag, const std:
     sendRawPacket(clientFd, PA_CHANNEL_CONTROL, body);
 }
 
-void AudioBridgeServer::writeAudio(const int16_t* pcmData, int32_t numFrames) {
-    if (numFrames <= 0 || pcmData == nullptr) return;
-
-    float vol = m_volume.load();
-    std::vector<int16_t> adjusted;
-    const int16_t* writePtr = pcmData;
-
-    if (vol < 0.999f) {
-        adjusted.resize(numFrames * m_channels);
-        for (size_t i = 0; i < adjusted.size(); ++i) {
-            adjusted[i] = static_cast<int16_t>(pcmData[i] * vol);
-        }
-        writePtr = adjusted.data();
-    }
-
-    if (m_stream != nullptr && !m_isNullSink.load()) {
-        int64_t timeoutNanoseconds = 50000000; // 50ms
-        int32_t offset = 0;
-        while (offset < numFrames) {
-            aaudio_result_t res = AAudioStream_write(
-                m_stream,
-                writePtr + offset * m_channels,
-                numFrames - offset,
-                timeoutNanoseconds
-            );
-            if (res > 0) {
-                m_framesWritten.fetch_add(res);
-                offset += res;
-            } else {
-                if (res < 0) {
-                    LOGW("AAudioStream_write error: %d", res);
-                }
-                break;
-            }
-        }
-    }
-}
-
 float AudioBridgeServer::getLatencyMs() const {
     if (m_stream == nullptr || m_isNullSink.load()) {
         return 0.0f;
     }
-    int32_t framesPerBurst = AAudioStream_getFramesPerBurst(m_stream);
-    int32_t bufferSize = AAudioStream_getBufferSizeInFrames(m_stream);
-    if (m_sampleRate > 0 && bufferSize > 0) {
-        return (static_cast<float>(bufferSize) / static_cast<float>(m_sampleRate)) * 1000.0f;
-    }
-    return (framesPerBurst > 0 && m_sampleRate > 0)
-        ? (static_cast<float>(framesPerBurst) / static_cast<float>(m_sampleRate)) * 1000.0f
-        : 0.0f;
+    const int64_t written = m_framesRead.load(std::memory_order_relaxed);
+    const int64_t handed = m_framesHandedToAaudio.load(std::memory_order_relaxed);
+    int64_t queuedFrames = written - handed;
+    if (queuedFrames < 0) queuedFrames = 0;
+    return (static_cast<float>(queuedFrames) / static_cast<float>(m_sampleRate)) * 1000.0f;
 }
 
 int32_t AudioBridgeServer::getUnderrunCount() const {
@@ -893,6 +1146,10 @@ int32_t AudioBridgeServer::getUnderrunCount() const {
         return 0;
     }
     return AAudioStream_getXRunCount(m_stream);
+}
+
+int64_t AudioBridgeServer::getStarvedFrames() const {
+    return m_starvedFrames.load(std::memory_order_relaxed);
 }
 
 void AudioBridgeServer::setVolume(float volume) {
@@ -948,6 +1205,12 @@ JNIEXPORT jint JNICALL
 Java_com_alw_workstation_bridge_wayland_audio_AudioBridgeManager_nativeGetAudioUnderruns(
     JNIEnv* /* env */, jobject /* thiz */) {
     return alw::getAudioServer()->getUnderrunCount();
+}
+
+JNIEXPORT jlong JNICALL
+Java_com_alw_workstation_bridge_wayland_audio_AudioBridgeManager_nativeGetAudioStarvedFrames(
+    JNIEnv* /* env */, jobject /* thiz */) {
+    return static_cast<jlong>(alw::getAudioServer()->getStarvedFrames());
 }
 
 JNIEXPORT void JNICALL
