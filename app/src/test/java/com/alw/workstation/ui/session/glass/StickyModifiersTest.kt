@@ -134,6 +134,55 @@ class StickyModifiersTest {
     }
 
     @Test
+    fun ctrlChordSkipsTemporaryShiftWrap() {
+        // TASK-065: Ctrl+C must reach the guest as the plain Ctrl chord —
+        // the temporary Shift wrap would emit Ctrl+Shift+C (copy chord).
+        sticky.tapModifier(StickyModifiers.MOD_CTRL) // pending
+        val events = sticky.pressChar('C')
+        assertEquals(
+            listOf(
+                GlassKeyEvent(46, true, StickyModifiers.META_CTRL),
+                GlassKeyEvent(46, false, StickyModifiers.META_CTRL),
+                GlassKeyEvent(StickyModifiers.MOD_CTRL, false, 0)
+            ),
+            events
+        )
+        assertTrue("no Shift event in a Ctrl chord", events.none { it.scanCode == StickyModifiers.MOD_SHIFT })
+    }
+
+    @Test
+    fun ctrlShiftDoubleLatchStillProducesShiftedChord() {
+        sticky.tapModifier(StickyModifiers.MOD_CTRL) // pending
+        sticky.tapModifier(StickyModifiers.MOD_SHIFT) // pending
+        val events = sticky.pressChar('C')
+        // Shift latched → pressKey path: base scan with ctrl|shift meta only.
+        assertEquals(
+            listOf(
+                GlassKeyEvent(46, true, StickyModifiers.META_CTRL or StickyModifiers.META_SHIFT),
+                GlassKeyEvent(46, false, StickyModifiers.META_CTRL or StickyModifiers.META_SHIFT),
+                GlassKeyEvent(StickyModifiers.MOD_SHIFT, false, 0),
+                GlassKeyEvent(StickyModifiers.MOD_CTRL, false, 0)
+            ),
+            events
+        )
+    }
+
+    @Test
+    fun plainUppercaseTypingStillWrapsShift() {
+        // No modifiers latched: 'C' still produces uppercase via the wrap.
+        val events = sticky.pressChar('C')
+        assertEquals(
+            listOf(
+                GlassKeyEvent(StickyModifiers.MOD_SHIFT, true, StickyModifiers.META_SHIFT),
+                GlassKeyEvent(46, true, StickyModifiers.META_SHIFT),
+                GlassKeyEvent(46, false, StickyModifiers.META_SHIFT),
+                GlassKeyEvent(StickyModifiers.MOD_SHIFT, false, 0)
+            ),
+            events
+        )
+    }
+
+    @Test
     fun unshiftedCharPressesPlain() {
         val events = sticky.pressChar('1')
         assertEquals(

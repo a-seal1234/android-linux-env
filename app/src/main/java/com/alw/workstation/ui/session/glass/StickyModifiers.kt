@@ -121,6 +121,12 @@ class StickyModifiers {
      */
     fun pressShiftedKey(scanCode: Int): List<GlassKeyEvent> {
         if (isHeld(MOD_SHIFT)) return pressKey(scanCode)
+        // TASK-065 chord integrity: when a non-Shift modifier is latched, the
+        // temporary Shift wrap would turn Ctrl+C into Ctrl+Shift+C (the copy
+        // chord) instead of the intended Ctrl+C. Dispatch the base scan with
+        // the held modifiers only; an explicit Shift+Ctrl double-latch still
+        // produces the shifted chord via the isHeld(MOD_SHIFT) path above.
+        if (heldModifiers().any { it != MOD_SHIFT }) return pressKey(scanCode)
         val meta = metaBits(heldModifiers() + MOD_SHIFT)
         val events = mutableListOf(
             GlassKeyEvent(MOD_SHIFT, true, meta),
